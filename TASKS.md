@@ -8,6 +8,10 @@ Short lettered bundles (owner, 2026-11-27).
 - Issues hold the acceptance criteria and live status.
 - One task issue, one branch and one PR. A bundle is a sequence of tasks, never a combined PR.
 
+**Agent loop (lab A165, 2026-11-30).** An issue with an `agent-task` block and `agent/queued` is built,
+reviewed and merged by the loop ([docs/AGENT_LOOP.md](docs/AGENT_LOOP.md)); the `Agent loop` issue is its
+board. Claim by hand only after removing `agent/queued`.
+
 ## Rules
 
 1. **Read first:** AGENTS.md, README.md, tools/README.md, PROTOTYPING.md, this file and the task issue.

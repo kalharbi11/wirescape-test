@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# The agent loop's tick (lab ruling A165; docs/AGENT_LOOP.md). Runs tools/agent/loop.py from main and
+# nothing else. Events made with GITHUB_TOKEN start no workflows, so the schedule covers those.
+name: agent-tick
+
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+  issues:
+    types: [labeled, closed]
+  pull_request:
+    types: [closed]
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: agent-tick
+  cancel-in-progress: false
+
+jobs:
+  tick:
+    if: github.repository == 'kalharbi11/wirescape-test'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Tick
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/agent/loop.py
