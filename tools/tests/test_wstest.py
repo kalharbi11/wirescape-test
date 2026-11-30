@@ -412,6 +412,40 @@ class PresentationTests(FakeLab):
         wstest.prepare_tree(self.lab, scratch, [self.thing(None)])
         self.assertEqual((scratch / wstest.UI_CATALOGUE).read_text(), '["essentials.existing"]\n')
 
+    # ---- PRES (lab A123): the pin's generator reads modules/*/presentation.json itself
+    FOLDER_GENERATOR = ("# SPDX-License-Identifier: GPL-3.0-only\nimport json, pathlib\n"
+                        "def folder_presentations(root):\n"
+                        "    return [json.loads(p.read_text()) for p in sorted((root / 'modules').glob('*/presentation.json'))]\n"
+                        "root = pathlib.Path(__file__).resolve().parents[1]\n"
+                        "d = json.loads((root / 'apps/studio/public/catalogue-presentation.json').read_text())\n"
+                        "ids = [m['id'] for m in d['modules']]\n"
+                        "for e in folder_presentations(root):\n"
+                        "    assert e['id'] not in ids, 'duplicate presentation ID'\n"
+                        "    ids.append(e['id'])\n"
+                        "(root / 'apps/studio/public/wirescape_modules.json').write_text(json.dumps(ids) + '\\n')\n")
+
+    def folder_pin(self):
+        write(self.upstream / wstest.UI_GENERATOR, self.FOLDER_GENERATOR)
+        git(self.upstream, "commit", "-qam", "PRES generator")
+        sha = git(self.upstream, "rev-parse", "HEAD").strip()
+        write(self.root / "LAB_PIN", f"repo=example/lab\ncommit={sha}\npinned=2026-11-30\n")
+        lab = wstest.Lab(self.root)
+        lab.fetch()
+        return lab
+
+    def test_pres_pin_leaves_the_sidecar_alone_and_the_generator_reads_the_folder(self):
+        lab = self.folder_pin()
+        self.assertTrue(wstest.folder_presentation_pin(lab.dir))
+        m = self.thing({"id": "test.thing", "name": "Thing"})
+        scratch = self.root / "build/scratch-pres"
+        wstest.prepare_tree(lab, scratch, [m])
+        self.assertEqual([x["id"] for x in self.sidecar(scratch)["modules"]], ["essentials.existing"])
+        self.assertEqual(json.loads((scratch / wstest.UI_CATALOGUE).read_text()),
+                         ["essentials.existing", "test.thing"])
+
+    def test_pre_pres_pin_is_not_detected(self):
+        self.assertFalse(wstest.folder_presentation_pin(self.lab.dir))
+
     def test_override_replaces_its_entry(self):
         folder = self.root / "modules/existing"
         import shutil

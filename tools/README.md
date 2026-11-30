@@ -38,6 +38,13 @@ If a proxy blocks `codeload.github.com`, add `--git-deps`: it runs the pinned la
 T0 stops a module at its first failing step and names it. Results go to `build/wstest-out/<variant>/`
 (`t0.json`, `check.json`, `cpu_probe.json`, the demo WAVs); CI uploads that folder as an artifact.
 
+## PRES pins (lab A123)
+
+When the pinned `tools/gen_ui_catalogue.py` defines `folder_presentations` (detected from the file, not a
+commit), it reads each staged `modules/*/presentation.json` itself and its stock sidecar is frozen. The
+harness then inserts nothing into the scratch sidecar and still runs the generator on the scratch tree.
+Earlier pins keep inserting each entry into the scratch sidecar (0024 §9.1 rule 2).
+
 ## MB1 compatibility (lab A106)
 
 Pins containing the MB1 descriptor-equality witness prepare a scratch tree before the normal build:

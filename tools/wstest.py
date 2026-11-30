@@ -319,11 +319,24 @@ def module_info_id(folder: Path) -> str | None:
     return found.group(1) if found else None
 
 
+def folder_presentation_pin(lab_dir: Path) -> bool:
+    """True when the pin's generator reads modules/*/presentation.json itself (lab PRES, A123), found
+    from the generator's own code, not a commit. Its sidecar is then frozen: nothing is inserted."""
+    generator = lab_dir / UI_GENERATOR
+    return generator.is_file() and "def folder_presentations" in generator.read_text(encoding="utf-8")
+
+
+def ships_presentation(lab_dir: Path, modules: list[Module]) -> bool:
+    """A PRES pin with at least one staged presentation.json: the generator must run on the scratch."""
+    return folder_presentation_pin(lab_dir) and any((m.folder / "presentation.json").is_file() for m in modules)
+
+
 def presentation_edit(lab_dir: Path, modules: list[Module]) -> dict[str, str]:
     """0024 §9.1 rule 2: each module's presentation.json object, inserted into the scratch sidecar
-    (appended for a new module, replacing the same id for an override). Empty without any."""
+    (appended for a new module, replacing the same id for an override). Empty without any, and empty
+    on a PRES pin, whose generator reads the staged module folders itself."""
     shipped = [m for m in modules if (m.folder / "presentation.json").is_file()]
-    if not shipped:
+    if not shipped or folder_presentation_pin(lab_dir):
         return {}
     if not (lab_dir / SIDECAR).is_file():
         raise Refused(f"the pin has no {SIDECAR} for presentation.json (0024 §9.1)")
@@ -613,7 +626,8 @@ def prepare_tree(lab: Lab, dest: Path, modules: list[Module], panels: bool = Fal
         for rel, generated in mb1_generate(lab, dest, modules).items():
             tree[rel] = ("edit", generated)
             stamp[rel] = sha256(generated)
-    elif SIDECAR in tree and tree[SIDECAR][0] == "edit" and (dest / UI_GENERATOR).is_file():
+    elif ((SIDECAR in tree and tree[SIDECAR][0] == "edit") or ships_presentation(lab.dir, modules)) \
+            and (dest / UI_GENERATOR).is_file():
         generated = run_ui_generator(dest)
         tree[UI_CATALOGUE] = ("edit", generated)
         stamp[UI_CATALOGUE] = sha256(generated)
@@ -1567,7 +1581,7 @@ def refresh_app_files(lab: Lab, scratch: Path, modules: list[Module], tracked: l
                     continue  # unchanged: keep its mtime so the dev server does not reload for nothing
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(source)
-        if SIDECAR in tree and (scratch / UI_GENERATOR).is_file():
+        if (SIDECAR in tree or ships_presentation(lab.dir, modules)) and (scratch / UI_GENERATOR).is_file():
             tree[UI_CATALOGUE] = ("edit", run_ui_generator(scratch))
         verify_scratch(scratch, tree, APP_KEEP)
     except Refused as error:
