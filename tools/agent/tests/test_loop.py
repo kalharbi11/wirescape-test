@@ -1,0 +1,182 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""decide() rules from docs/AGENT_LOOP.md, on fake snapshots (no network)."""
+import datetime as dt
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import loop  # noqa: E402
+
+NOW = dt.datetime(2026, 12, 1, 15, 0, tzinfo=dt.timezone.utc)
+BOT = "github-actions[bot]"
+H = "a" * 40
+CFG = {"slots": 2, "max_jobs_per_day": 12, "max_fix_rounds": 2,
+       "trusted_logins": ["kalharbi11", BOT, "wirescape-agent[bot]"],
+       "serial_paths": ["tools/**", ".github/workflows/**", "LAB_PIN"],
+       "models": {"light": "haiku", "standard": "sonnet", "heavy": "opus"}, "paused": False}
+
+
+def block(paths="modules/delay/**, modules/README.md", tier="standard", depends=""):
+    dep = f"depends: {depends}\n" if depends else ""
+    return f"Do it.\n<!-- agent-task\ntier: {tier}   # light | standard | heavy\npaths: {paths}\n{dep}-->\n"
+
+
+def issue(n, labels=("agent/queued",), body=None, by="kalharbi11", comments=(), created=None):
+    return {"number": n, "title": f"T{n}: task", "body": block() if body is None else body,
+            "labels": list(labels), "created_at": created or f"2026-11-30T10:{n % 60:02d}:00Z",
+            "queued_by": by, "author": "kalharbi11", "comments": list(comments)}
+
+
+def pr(n, issue_n, head=H, files=("modules/delay/dsp.h",), comments=(), labels=()):
+    return {"number": n, "branch": f"agent/{issue_n}-task", "head_sha": head,
+            "files": list(files), "comments": list(comments), "labels": list(labels)}
+
+
+def run(wf, head=H, status="completed", conclusion="success", title="", created="2026-12-01T12:00:00Z"):
+    return {"id": 1, "workflow": wf, "head_sha": head, "status": status, "conclusion": conclusion,
+            "url": "https://x/run/1", "created_at": created, "title": title}
+
+
+def job(mode, issue_n, pr_n=0, sha="", **kw):
+    return run("agent-job", title=f"agent-job {mode} issue {issue_n} pr {pr_n} sha {sha}", **kw)
+
+
+def snap(issues=(), prs=(), runs=(), board=None):
+    return {"issues": list(issues), "prs": list(prs), "runs": list(runs), "board": board}
+
+
+def ops(actions, op):
+    return [a for a in actions if a["op"] == op]
+
+
+class Block(unittest.TestCase):
+    def test_parse(self):
+        b = loop.parse_block(block(depends="#62, #64"))
+        self.assertEqual(b, {"tier": "standard", "paths": ["modules/delay/**", "modules/README.md"],
+                             "depends": [62, 64]})
+
+    def test_invalid(self):
+        for body in ("no block", block(tier="huge"), block(paths=""), block(paths="../x"),
+                     "<!-- agent-task\ntier: light\npaths: a\nwho: me\n-->"):
+            self.assertIsInstance(loop.parse_block(body), str, body)
+
+    def test_globs(self):
+        self.assertTrue(loop.path_allowed("modules/delay/a/b.h", ["modules/delay/**"]))
+        self.assertFalse(loop.path_allowed("modules/delayx/a.h", ["modules/delay/**"]))
+        self.assertFalse(loop.path_allowed("modules/x/README.md", ["modules/*.md"]))
+        self.assertTrue(loop.globs_overlap(["tools/**"], ["tools/agent/loop.py"]))
+        self.assertFalse(loop.globs_overlap(["modules/delay/**"], ["modules/README.md"]))
+
+
+class Rules(unittest.TestCase):
+    def test_paused_only_board(self):
+        for cfg, board in ((dict(CFG, paused=True), None),
+                           (CFG, {"number": 1, "labels": ["agent/paused"]})):
+            acts = loop.decide(snap([issue(5)]), cfg, NOW)
+            self.assertEqual([a["op"] for a in acts], ["board"])
+
+    def test_release_and_start(self):
+        acts = loop.decide(snap([issue(5)]), CFG, NOW)
+        self.assertIn({"op": "label", "issue": 5, "add": ["agent/ready"], "remove": []}, acts)
+        d = ops(acts, "dispatch")
+        self.assertEqual(d[0]["workflow"], "agent-job.yml")
+        self.assertEqual(d[0]["inputs"], {"issue": "5", "mode": "build", "pr": "0", "sha": "",
+                                           "model": "sonnet"})
+        self.assertTrue(any(a["op"] == "comment" and a["body"].startswith("Claimed: agent-loop; 2026-12-01")
+                            for a in acts))
+
+    def test_depends_open_waits(self):
+        acts = loop.decide(snap([issue(5, body=block(depends="#6")), issue(6, labels=())]), CFG, NOW)
+        self.assertFalse(ops(acts, "dispatch"))
+        acts = loop.decide(snap([issue(5, body=block(depends="#6"))]), CFG, NOW)
+        self.assertTrue(ops(acts, "dispatch"))
+
+    def test_untrusted_and_invalid_comment_once(self):
+        acts = loop.decide(snap([issue(5, by="stranger"), issue(7, body="nothing")]), CFG, NOW)
+        self.assertFalse(ops(acts, "dispatch"))
+        self.assertEqual(sorted(a["issue"] for a in ops(acts, "comment")), [5, 7])
+        said = [{"login": BOT, "body": loop.INVALID_MARK + " x"}]
+        acts = loop.decide(snap([issue(7, body="nothing", comments=said)]), CFG, NOW)
+        self.assertFalse(ops(acts, "comment"))
+
+    def test_slots_budget_and_overlap(self):
+        three = [issue(n, labels=("agent/queued", "agent/ready"),
+                       body=block(paths=f"modules/m{n}/**")) for n in (1, 2, 3)]
+        self.assertEqual(len(ops(loop.decide(snap(three), CFG, NOW), "dispatch")), 2)
+        busy = [job("build", 9, status="in_progress")]
+        self.assertEqual(len(ops(loop.decide(snap(three, runs=busy), CFG, NOW), "dispatch")), 1)
+        spent = [job("build", 100 + i) for i in range(12)]
+        self.assertFalse(ops(loop.decide(snap(three, runs=spent), CFG, NOW), "dispatch"))
+        same = [issue(n, labels=("agent/queued", "agent/ready")) for n in (1, 2)]
+        self.assertEqual([a["inputs"]["issue"] for a in ops(loop.decide(snap(same), CFG, NOW), "dispatch")],
+                         ["1"])
+        serial = [issue(1, labels=("agent/queued", "agent/ready"), body=block(paths="tools/a.py")),
+                  issue(2, labels=("agent/queued", "agent/ready"), body=block(paths="LAB_PIN"))]
+        self.assertEqual(len(ops(loop.decide(snap(serial), CFG, NOW), "dispatch")), 1)
+        open_pr = snap(three[:1], prs=[pr(20, 9, files=["modules/m1/x.h"])])
+        self.assertFalse(ops(loop.decide(open_pr, CFG, NOW), "dispatch"))
+
+    def test_ci_missing_dispatched(self):
+        acts = loop.decide(snap([issue(5, labels=("agent/in-progress",))], [pr(20, 5)]), CFG, NOW)
+        self.assertEqual(sorted((a["workflow"], a["ref"]) for a in ops(acts, "dispatch")),
+                         [("t0.yml", "agent/5-task"), ("t1.yml", "agent/5-task")])
+
+    def test_review_then_merge(self):
+        green = [run("t0"), run("t1")]
+        acts = loop.decide(snap([issue(5, labels=("agent/in-progress",))], [pr(20, 5)], green), CFG, NOW)
+        self.assertEqual(ops(acts, "dispatch")[0]["inputs"]["mode"], "review")
+        ok = [{"login": BOT, "body": f"Reviewed {H[:7]}: ok\n\n---"}]
+        acts = loop.decide(snap([issue(5, labels=("agent/in-progress",))], [pr(20, 5, comments=ok)], green),
+                           CFG, NOW)
+        self.assertEqual(ops(acts, "merge"), [{"op": "merge", "pr": 20, "sha": H, "issue": 5,
+                                               "title": "T5: task (#20)"}])
+        # a review of an older head, or by a person, does not merge
+        old = [{"login": BOT, "body": "Reviewed bbbbbbb: ok"}, {"login": "kalharbi11", "body": ok[0]["body"]}]
+        acts = loop.decide(snap([], [pr(20, 5, comments=old)], green), CFG, NOW)
+        self.assertFalse(ops(acts, "merge"))
+
+    def test_docs_only_needs_only_review(self):
+        ok = [{"login": BOT, "body": f"Reviewed {H[:7]}: ok"}]
+        acts = loop.decide(snap([], [pr(20, 5, files=["README.md"], comments=ok)]), CFG, NOW)
+        self.assertTrue(ops(acts, "merge"))
+
+    def test_fix_rounds_then_architect(self):
+        red = [run("t0", conclusion="failure"), run("t1")]
+        acts = loop.decide(snap([], [pr(20, 5)], red), CFG, NOW)
+        self.assertEqual(ops(acts, "dispatch")[0]["inputs"]["mode"], "fix")
+        self.assertIn({"op": "label", "issue": 20, "add": ["fix-round/1"], "remove": []}, acts)
+        acts = loop.decide(snap([], [pr(20, 5, labels=["fix-round/2"])], red), CFG, NOW)
+        self.assertFalse(ops(acts, "dispatch"))
+        self.assertEqual(ops(acts, "architect")[0]["run"]["workflow"], "t0")
+        changes = [{"login": BOT, "body": f"Changes requested {H[:7]}:\n1. x"}]
+        acts = loop.decide(snap([], [pr(20, 5, comments=changes)], [run("t0"), run("t1")]), CFG, NOW)
+        self.assertEqual(ops(acts, "dispatch")[0]["inputs"]["mode"], "fix")
+        # a fix already ran on this head and changed nothing: stop
+        acts = loop.decide(snap([], [pr(20, 5)], red + [job("fix", 5, 20, H[:7])]), CFG, NOW)
+        self.assertTrue(ops(acts, "architect"))
+        # needs/architect: never touched again
+        acts = loop.decide(snap([], [pr(20, 5, labels=["needs/architect"])], red), CFG, NOW)
+        self.assertEqual([a["op"] for a in acts], ["board"])
+
+    def test_wait_while_job_runs(self):
+        busy = [run("t0", conclusion="failure"), run("t1"), job("fix", 5, 20, H[:7], status="queued")]
+        acts = loop.decide(snap([], [pr(20, 5)], busy), CFG, NOW)
+        self.assertEqual([a["op"] for a in acts], ["board"])
+
+    def test_job_without_pr_blocked(self):
+        acts = loop.decide(snap([issue(5, labels=("agent/queued", "agent/in-progress"))],
+                                runs=[job("build", 5, conclusion="failure")]), CFG, NOW)
+        self.assertIn({"op": "label", "issue": 5, "add": ["agent/blocked"], "remove": ["agent/in-progress"]},
+                      acts)
+        acts = loop.decide(snap([issue(5, labels=("agent/queued", "agent/in-progress"))],
+                                runs=[job("build", 5, status="in_progress")]), CFG, NOW)
+        self.assertEqual([a["op"] for a in acts], ["board"])
+
+    def test_board_lists(self):
+        acts = loop.decide(snap([issue(5, labels=("agent/queued", "agent/blocked"))]), CFG, NOW)
+        self.assertIn("#5", ops(acts, "board")[0]["body"])
+
+
+if __name__ == "__main__":
+    unittest.main()

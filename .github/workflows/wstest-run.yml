@@ -88,7 +88,9 @@ jobs:
         run: python tools/wstest.py fetch
       - name: Harness unit tests
         if: inputs.all
-        run: python -m unittest discover -s tools/tests -v
+        run: |
+          python -m unittest discover -s tools/tests -v
+          python -m unittest discover -s tools/agent/tests -v
       - name: T0 on changed modules
         if: inputs.modules != ''
         env:
