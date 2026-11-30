@@ -5,14 +5,10 @@ New module, lab `proposals/0024` §4.3 and the §4.0 conventions (C2 beat clock,
 code). There is no outside source.
 
 ## `beat_clock.h` (C2, C6)
-- **A byte copy of `modules/random/beat_clock.h`** from `main` at `fe4b974` (after MOD-3a).
-- **Licence:** `GPL-3.0-only OR MIT`, as in Random's DESIGN.md.
-- **The copy check:**
-  - `beat_clock_copy_matches_random` in `tests.cpp` reads this folder's copy at test time, with CRs
-    removed so a Windows checkout still matches, and checks its FNV-1a 64 hash and length against
-    Random's copy.
-  - When both folders are staged in one scratch tree, it also compares the two files directly.
-  - Changing either copy means changing both, and the constant.
+- **From the lab SDK.** `dsp.h` includes `<wirescape/beat_clock.h>` from the pinned lab (MIT). The private
+  copy was deleted at the pin bump of lab #974 (LR-8 done).
+- **The check:** `beat_clock_is_sdk_header` in `tests.cpp` fails to compile unless the SDK header's guard
+  is defined, and fails if this folder holds a `beat_clock.h` of its own.
 - **Clock mode** uses `clock_ppq` 1, fixed (§4.3: one beat per input edge).
 
 ## How outputs are clocked
@@ -79,11 +75,5 @@ All fields are little-endian u32 words, in this order:
 The loader validates everything before committing. Future versions return `WS2_UNSUPPORTED`.
 
 ## Limitations
-- **`beat_clock.h` belongs in the lab SDK** (SDK-1, lab 0024 §5.3).
-  - Both `modules/random` and `modules/clock_divmult` carry a byte copy.
-  - **Smallest lab change:** add `sdk/include/wirescape/beat_clock.h` (the MIT side of the licence),
-    unchanged in behaviour, with SDK tests. Modules then include it from the SDK include path and drop
-    their copies at the next pin bump.
-  - **Lab issue:** to file, labelled `limitation found` (requested from the lab Architect in this PR);
-    see `modules/README.md`.
-  - **Workaround:** the copies in the two folders, checked identical by `tests.cpp`.
+- **`beat_clock.h`** came from the lab SDK once the pin included SDK-1 ([LR-8](../../LAB_REQUESTS.md),
+  done). No workaround remains.
