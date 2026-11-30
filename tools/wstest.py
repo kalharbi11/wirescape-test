@@ -328,13 +328,31 @@ def ships_presentation(lab_dir: Path, modules: list[Module]) -> bool:
     return folder_presentation_pin(lab_dir) and any((m.folder / "presentation.json").is_file() for m in modules)
 
 
+def pres_override_edit(lab_dir: Path, shipped: list[Module]) -> dict[str, str]:
+    """PRES pin (lab A123): the generator reads the staged folders itself and refuses an ID that is also in
+    the frozen stock sidecar. An override replaces its module, so its stock entry is dropped from the
+    scratch sidecar and the generator re-adds the entry from the override's folder. New modules add nothing."""
+    overrides = {module_info_id(m.folder) for m in shipped if m.kind == "override"}
+    sidecar_path = lab_dir / SIDECAR
+    if not overrides or not sidecar_path.is_file():
+        return {}
+    sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    kept = [e for e in sidecar["modules"] if e.get("id") not in overrides]
+    if len(kept) == len(sidecar["modules"]):
+        return {}
+    sidecar["modules"] = kept
+    return {SIDECAR: json.dumps(sidecar, indent=1, ensure_ascii=False) + "\n"}
+
+
 def presentation_edit(lab_dir: Path, modules: list[Module]) -> dict[str, str]:
     """0024 §9.1 rule 2: each module's presentation.json object, inserted into the scratch sidecar
-    (appended for a new module, replacing the same id for an override). Empty without any, and empty
-    on a PRES pin, whose generator reads the staged module folders itself."""
+    (appended for a new module, replacing the same id for an override). Empty without any. A PRES pin's
+    generator reads the staged folders itself: see pres_override_edit."""
     shipped = [m for m in modules if (m.folder / "presentation.json").is_file()]
-    if not shipped or folder_presentation_pin(lab_dir):
+    if not shipped:
         return {}
+    if folder_presentation_pin(lab_dir):
+        return pres_override_edit(lab_dir, shipped)
     if not (lab_dir / SIDECAR).is_file():
         raise Refused(f"the pin has no {SIDECAR} for presentation.json (0024 §9.1)")
     sidecar = json.loads((lab_dir / SIDECAR).read_text(encoding="utf-8"))

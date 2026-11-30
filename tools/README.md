@@ -41,7 +41,9 @@ T0 stops a module at its first failing step and names it. Results go to `build/w
 
 When the pinned `tools/gen_ui_catalogue.py` defines `folder_presentations` (detected from the file, not a
 commit), it reads each staged `modules/*/presentation.json` itself and its stock sidecar is frozen. The
-harness then inserts nothing into the scratch sidecar and still runs the generator on the scratch tree.
+harness then inserts nothing into the scratch sidecar (an override's stock entry is dropped instead, since
+the generator refuses an ID in both places), runs the generator on the scratch tree, and accepts exactly the
+`panels/` and `presets/` files that generator creates or changes.
 Earlier pins keep inserting each entry into the scratch sidecar (0024 §9.1 rule 2).
 
 ## MB1 compatibility (lab A106)

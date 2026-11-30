@@ -475,6 +475,18 @@ class PresentationTests(FakeLab):
         with self.assertRaises(wstest.Refused):
             wstest.prepare_tree(lab, self.root / "build/scratch-pres3", [m])
 
+    def test_pres_pin_override_drops_the_stock_entry_so_the_folder_entry_is_the_only_one(self):
+        lab = self.folder_pin()
+        folder = self.root / "modules/existing"
+        import shutil
+        shutil.copytree(lab.dir / "modules/existing", folder)
+        write(folder / "presentation.json", json.dumps({"id": "essentials.existing", "name": "Renamed"}))
+        m = wstest.Module("existing", folder, "override", "existing::Existing")
+        scratch = self.root / "build/scratch-pres-override"
+        wstest.prepare_tree(lab, scratch, [m])  # the pin's generator refuses a duplicate ID
+        self.assertEqual(json.loads((scratch / wstest.UI_CATALOGUE).read_text()), ["essentials.existing"])
+        self.assertEqual(self.sidecar(scratch)["modules"], [])
+
     def test_pre_pres_pin_is_not_detected(self):
         self.assertFalse(wstest.folder_presentation_pin(self.lab.dir))
 
