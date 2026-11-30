@@ -2,7 +2,7 @@
 // essentials.clock_divmult (MOD-4) tests, written before the DSP: ÷N and ×N counts over 64 edges and
 // after reset, ×N under a jittered and an accelerating clock, width at 0.01 and 0.99, a ratio change
 // mid-period, transport mode playing and stopped, a 16-channel host, state round-trip, zero
-// allocations, finite output at extremes, and the beat_clock.h copy matching essentials.random's.
+// allocations, finite output at extremes, and <wirescape/beat_clock.h> from the lab SDK being the header in use.
 #include "dsp.h"
 #include "../../tests/native/abi2/dsp_fixture.h"
 #include "../../tests/native/abi2/allocation_watch.h"
@@ -20,28 +20,17 @@
 using Mod = ws::Module<wsmod::ClockDivMult>;
 static constexpr int kRatio[19] = {-16, -12, -8, -7, -6, -5, -4, -3, -2, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16};
 
-// ---- beat_clock.h is a byte copy of modules/random/beat_clock.h (0024 §4.0 C6)
-static std::string read_file(const std::string &path) {
-    std::ifstream f(path, std::ios::binary);
-    std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    std::string out;
-    for (char c : s) if (c != '\r') out += c;  // a Windows checkout may add CRs
-    return out;
-}
-static uint64_t fnv1a(const std::string &s) {
-    uint64_t h = 0xcbf29ce484222325ull;
-    for (unsigned char c : s) h = (h ^ c) * 0x100000001b3ull;
-    return h;
-}
-static void beat_clock_copy_matches_random() {
-    const std::string mine = read_file(std::string(WSDM_SOURCE_DIR) + "/beat_clock.h");
-    VERIFY(!mine.empty());
-    // FNV-1a 64 of modules/random/beat_clock.h at MOD-3a (fe4b974), CRs removed. Change both copies and
-    // this constant together, or not at all.
-    VERIFY(fnv1a(mine) == 0xc350780f5a66cdeeull && mine.size() == 7633);
-    // When both folders are staged (one scratch tree with random too), compare them directly.
-    const std::string theirs = read_file(std::string(WSDM_SOURCE_DIR) + "/../random/beat_clock.h");
-    if (!theirs.empty()) VERIFY(theirs == mine);
+// ---- the SDK's beat_clock.h is the one in use (lab 0024 §4.0 C6; LR-8)
+// The guard macro is defined only by <wirescape/beat_clock.h> from the pinned lab SDK, and this folder
+// no longer holds a private copy, so a stray local header would be found first and fail the file check.
+#ifndef WSBEAT_BEAT_CLOCK_H
+#error "dsp.h must include <wirescape/beat_clock.h> from the pinned lab SDK"
+#endif
+static void beat_clock_is_sdk_header() {
+    const std::string local = std::string(WSDM_SOURCE_DIR) + "/beat_clock.h";
+    VERIFY(!std::ifstream(local).good());  // no private copy beside dsp.h
+    // The SDK header's shared tables are what dsp.h sees.
+    VERIFY(wsbeat::division_beats(7.f) == 1.0 && wsbeat::division_beats(2.f) == 4.0);
 }
 
 // ---- harness
@@ -348,7 +337,7 @@ static void zero_allocations() {
 }
 
 int main() {
-    beat_clock_copy_matches_random();
+    beat_clock_is_sdk_header();
     descriptor();
     counts_over_64_edges_and_after_reset();
     multiply_never_exceeds_n();
@@ -359,6 +348,6 @@ int main() {
     sixteen_channel_host_and_extremes();
     state_round_trip();
     zero_allocations();
-    std::puts("PASS essentials.clock_divmult (MOD-4): beat_clock copy, ÷N/×N counts, reset, jitter, width, ratio change, transport, state, no allocations");
+    std::puts("PASS essentials.clock_divmult (MOD-4): SDK beat_clock, ÷N/×N counts, reset, jitter, width, ratio change, transport, state, no allocations");
     return 0;
 }

@@ -18,7 +18,6 @@ python tools/wstest.py t2 <name>              # T2 (normally the owner's dispatc
 python tools/wstest.py app <name>...          # local only: engine + Studio + desktop build in build/app-<sha7>/; --launch starts it (owner only: may open audio)
 python tools/wstest.py ui <name>...           # local only: Studio dev server (fake engine); edit panel.json / presentation.json, reload
 python tools/wstest.py shot <name> [--dark]   # local only: render the module's card in the app tree's Studio to a PNG
-python tools/wstest.py studio-diff            # regenerate tools/studio/lab.patch (workshop Studio overlay, app tree only)
 python -m unittest discover -s tools/tests    # fast harness unit tests (fake lab, no build)
 ```
 If a proxy blocks `codeload.github.com`, add `--git-deps`: it runs the pinned lab's own
@@ -37,6 +36,15 @@ If a proxy blocks `codeload.github.com`, add `--git-deps`: it runs the pinned la
 
 T0 stops a module at its first failing step and names it. Results go to `build/wstest-out/<variant>/`
 (`t0.json`, `check.json`, `cpu_probe.json`, the demo WAVs); CI uploads that folder as an artifact.
+
+## PRES pins (lab A123)
+
+When the pinned `tools/gen_ui_catalogue.py` defines `folder_presentations` (detected from the file, not a
+commit), it reads each staged `modules/*/presentation.json` itself and its stock sidecar is frozen. The
+harness then inserts nothing into the scratch sidecar (an override's stock entry is dropped instead, since
+the generator refuses an ID in both places), runs the generator on the scratch tree, and accepts exactly the
+`panels/` and `presets/` files that generator creates or changes.
+Earlier pins keep inserting each entry into the scratch sidecar (0024 §9.1 rule 2).
 
 ## MB1 compatibility (lab A106)
 
@@ -61,7 +69,6 @@ Missing, stale, corrupt or noncanonical projection output refuses registration.
 Only the exact verified bytes are added to the scratch verification map; the
 pinned checkout is untouched, and every other unapproved file change remains
 a failure. Pre-MB2 pins without the tracked projection keep the previous allowlist.
-The Studio overlay stays app-tree-only.
 
 ## Fast offline listening preview
 

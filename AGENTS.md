@@ -24,9 +24,8 @@ bundle until a session claims it, and each bundle has one open PR at a time.
 ## Keep always
 1. **Only module folders, the harness, experiments and docs live here.** Paths: `modules/**`, `tools/**`,
    `experiments/**`, `.github/workflows/**`, `LAB_PIN` and the top-level docs.
-2. **Never edit the lab from here.** The only changes made to lab trees are the harness's mechanical
-   registration in its scratch copy and the Architect-approved workshop Studio overlay (`tools/studio/`,
-   PR #54), when present, in the separate app tree only. The overlay never reaches T0/T1/T2 or the pinned lab checkout.
+2. **Never edit the lab from here.** The only change made to a lab tree is the harness's mechanical
+   registration in its scratch copy. (The workshop Studio overlay was deleted in PR #94; lab UI-1 took it.)
    - A module that needs anything else gets **one row in [`LAB_REQUESTS.md`](LAB_REQUESTS.md)** (the living
      ledger of lab-facing gaps). Anything else means the engine, host, SDK, Studio, a lab test or a lab tool.
    - The row (ID `LR-n`) holds the module and PR that found it, what the lab lacks, the smallest lab change,
@@ -34,7 +33,7 @@ bundle until a session claims it, and each bundle has one open PR at a time.
    - **Nothing is filed in `kalharbi11/wirescape-lab` unless the owner asks** (owner, 2026-11-27). When the
      owner asks, file the issue and set the row to `sent to lab #N`.
      **Standing yes (owner, 2026-11-28, lab 0026 §8):** the lab Architect files LR-2, LR-3, LR-4 and LR-6.
-   - Except for the workshop-only Studio overlay described above, a workaround may only be code inside the module's own folder, listed in `DESIGN.md` "Limitations",
+   - A workaround may only be code inside the module's own folder, listed in `DESIGN.md` "Limitations",
      which links to its `LR-n` rows.
    - A module that needs a lab behaviour change is still blocked (`blocked: LR-n` in `modules/README.md`).
 3. **Realtime rules in module code:** no allocation, locks, I/O, exceptions, logging or JSON in
@@ -124,7 +123,7 @@ patch compiler, a plugin build. **An experiment answers a question; it does not 
 - **Shape:** one bundle, at most three tasks, the same review and merge rules as modules. The last task
   writes `experiments/<name>/FINDINGS.md`: what worked, numbers, and the `LR-n` rows it needs. The owner
   then says continue, promote or stop.
-- UI experiments use the workshop Studio overlay (`tools/studio/`), not `experiments/`.
+- UI experiments run against the pinned lab Studio through `wstest ui/app/shot`, not `experiments/`.
 
 ## Who decides (owner, 2026-11-28; lab 0026 §15)
 Technical questions (DSP, stability, tests, CI, pins): the agents and the lab Architect decide. Anything a

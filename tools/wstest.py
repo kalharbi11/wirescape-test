@@ -18,7 +18,6 @@ Devices stay off: nothing here opens audio, MIDI or a LAN socket.
   ui <module>...             local convenience: Studio dev server in a browser (fake engine), with
                              panel.json / presentation.json save-and-reload; --check type-checks Studio
   shot <module>              local convenience: render the module's card in the Studio app tree to a PNG
-  studio-diff                regenerate tools/studio/lab.patch from the workshop Studio overlay
 
 A <module> is a folder name under modules/ (else under tools/fixtures/), or a path to a module folder.
 """
@@ -26,7 +25,6 @@ from __future__ import annotations
 
 import argparse
 import copy
-import difflib
 import hashlib
 import json
 import math
@@ -61,12 +59,11 @@ PROJECTION_FIELDS = ("id", "name", "abi_version", "version", "inputs", "outputs"
 BENCH_SETS = "bench/module_sets.json"
 S0_FIXTURE = "host/sidecar/testdata/s0_catalogue.ndjson"
 PANELS_DIR = "apps/studio/public/panels"
+PRESETS_DIR = "apps/studio/public/presets"
 PANEL_FILE = "panel.json"
 # Keys of Studio's PanelOverride (apps/studio/src/panels/layouts.ts) plus the licence key.
 PANEL_KEYS = ("width", "code", "layout", "sections", "short", "roles", "widgets", "panes",
               "paneOptions", "hidden", "modPorts", "ports")
-STUDIO_OVERLAY = "tools/studio"   # workshop Studio overlay (app tree only); see tools/studio/README.md
-STUDIO_PREFIX = "apps/studio/src/"
 APP_KEEP = ("apps/studio/node_modules", "apps/studio/dist", "apps/desktop/node_modules",
             "apps/desktop/build")  # survive an app-tree refresh so npm and Vite stay incremental
 
@@ -319,12 +316,43 @@ def module_info_id(folder: Path) -> str | None:
     return found.group(1) if found else None
 
 
+def folder_presentation_pin(lab_dir: Path) -> bool:
+    """True when the pin's generator reads modules/*/presentation.json itself (lab PRES, A123), found
+    from the generator's own code, not a commit. Its sidecar is then frozen: nothing is inserted."""
+    generator = lab_dir / UI_GENERATOR
+    return generator.is_file() and "def folder_presentations" in generator.read_text(encoding="utf-8")
+
+
+def ships_presentation(lab_dir: Path, modules: list[Module]) -> bool:
+    """A PRES pin with at least one staged presentation.json: the generator must run on the scratch."""
+    return folder_presentation_pin(lab_dir) and any((m.folder / "presentation.json").is_file() for m in modules)
+
+
+def pres_override_edit(lab_dir: Path, shipped: list[Module]) -> dict[str, str]:
+    """PRES pin (lab A123): the generator reads the staged folders itself and refuses an ID that is also in
+    the frozen stock sidecar. An override replaces its module, so its stock entry is dropped from the
+    scratch sidecar and the generator re-adds the entry from the override's folder. New modules add nothing."""
+    overrides = {module_info_id(m.folder) for m in shipped if m.kind == "override"}
+    sidecar_path = lab_dir / SIDECAR
+    if not overrides or not sidecar_path.is_file():
+        return {}
+    sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    kept = [e for e in sidecar["modules"] if e.get("id") not in overrides]
+    if len(kept) == len(sidecar["modules"]):
+        return {}
+    sidecar["modules"] = kept
+    return {SIDECAR: json.dumps(sidecar, indent=1, ensure_ascii=False) + "\n"}
+
+
 def presentation_edit(lab_dir: Path, modules: list[Module]) -> dict[str, str]:
     """0024 §9.1 rule 2: each module's presentation.json object, inserted into the scratch sidecar
-    (appended for a new module, replacing the same id for an override). Empty without any."""
+    (appended for a new module, replacing the same id for an override). Empty without any. A PRES pin's
+    generator reads the staged folders itself: see pres_override_edit."""
     shipped = [m for m in modules if (m.folder / "presentation.json").is_file()]
     if not shipped:
         return {}
+    if folder_presentation_pin(lab_dir):
+        return pres_override_edit(lab_dir, shipped)
     if not (lab_dir / SIDECAR).is_file():
         raise Refused(f"the pin has no {SIDECAR} for presentation.json (0024 §9.1)")
     sidecar = json.loads((lab_dir / SIDECAR).read_text(encoding="utf-8"))
@@ -478,10 +506,10 @@ def mb1_generate(lab: Lab, dest: Path, modules: list[Module]) -> dict[str, bytes
                     indent=1, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
         except (OSError, ValueError, KeyError, TypeError) as error:
             raise Refused(f"wire-describe: {error}") from error
-        generated = run_ui_generator(dest, describe)
+        generated, studio = generate_ui(dest, describe)
         if not (dest / KNOWN_IDS).is_file() or (dest / KNOWN_IDS).read_bytes() != known:
             raise Refused(f"{KNOWN_IDS}: does not match scratch wire-describe output")
-    outputs = {UI_CATALOGUE: generated, KNOWN_IDS: known}
+    outputs = {UI_CATALOGUE: generated, KNOWN_IDS: known, **studio}
     if projection is not None:
         target = dest / DESCRIPTOR_INVENTORY
         if not target.is_file() or target.read_bytes() != projection:
@@ -491,10 +519,9 @@ def mb1_generate(lab: Lab, dest: Path, modules: list[Module]) -> dict[str, bytes
 
 
 def expected_tree(lab: Lab, tracked: list[str], modules: list[Module],
-                  panels: bool = False, overlay: dict[str, bytes] | None = None
+                  panels: bool = False
                   ) -> dict[str, tuple[str, Path | bytes]]:
-    """relative path -> ("lab"|"module"|"edit", source) for every file the scratch tree must hold.
-    `overlay` (app tree only, from load_overlay) replaces or adds workshop Studio files."""
+    """relative path -> ("lab"|"module"|"edit", source) for every file the scratch tree must hold."""
     replaced = {m.name for m in modules}
     tree: dict[str, tuple[str, Path | bytes]] = {}
     for rel in tracked:
@@ -511,8 +538,6 @@ def expected_tree(lab: Lab, tracked: list[str], modules: list[Module],
         tree[rel] = ("edit", text.encode("utf-8"))
     if mb1_pin(lab.dir):
         tree[BENCH_SETS] = ("edit", bench_inventory(lab.dir, modules))
-    for rel, data in (overlay or {}).items():
-        tree[rel] = ("edit", data)
     return tree
 
 
@@ -553,6 +578,18 @@ def verify_scratch(scratch: Path, tree: dict, keep: tuple[str, ...] = ()) -> Non
                       + detail + "). A module that needs a lab change files a `limitation found` issue.")
 
 
+def studio_outputs(dest: Path) -> dict[str, bytes]:
+    """Bytes of every file under the Studio panels/ and presets/ folders (what a PRES generator writes)."""
+    found = {}
+    for folder in (PANELS_DIR, PRESETS_DIR):
+        base = dest / folder
+        if base.is_dir():
+            for path in sorted(base.rglob("*")):
+                if path.is_file():
+                    found[path.relative_to(dest).as_posix()] = path.read_bytes()
+    return found
+
+
 def run_ui_generator(dest: Path, describe: Path | None = None) -> bytes:
     """§9.1 rule 2: the pin's own generator, unmodified, without --check. Its output is the only
     other allowed difference; verify_scratch refuses anything else it touches."""
@@ -564,6 +601,14 @@ def run_ui_generator(dest: Path, describe: Path | None = None) -> bytes:
         raise Refused(f"{UI_GENERATOR} refused the presentation.json entries:\n"
                       + tail(result.stdout + result.stderr, 10))
     return (dest / UI_CATALOGUE).read_bytes()
+
+
+def generate_ui(dest: Path, describe: Path | None = None) -> tuple[bytes, dict[str, bytes]]:
+    """run_ui_generator plus the panels/ and presets/ files a PRES pin's generator (lab A123) creates or
+    changes from the staged folders. Exactly those files are accepted as generator output."""
+    before = studio_outputs(dest)
+    generated = run_ui_generator(dest, describe)
+    return generated, {rel: data for rel, data in studio_outputs(dest).items() if before.get(rel) != data}
 
 
 def clean_except(dest: Path, keep: tuple[str, ...]) -> None:
@@ -579,12 +624,11 @@ def clean_except(dest: Path, keep: tuple[str, ...]) -> None:
 
 
 def prepare_tree(lab: Lab, dest: Path, modules: list[Module], panels: bool = False,
-                 keep: tuple[str, ...] = (), overlay: dict[str, bytes] | None = None) -> dict:
+                 keep: tuple[str, ...] = ()) -> dict:
     """Recreate dest from the pin, apply the module folders and registration, then verify.
-    `panels` (the app tree) also writes panels/<id>.json; `keep` leaves install outputs in place;
-    `overlay` (the app tree) adds the workshop Studio files. T0/T1/T2 trees never pass one."""
+    `panels` (the app tree) also writes panels/<id>.json; `keep` leaves install outputs in place."""
     tracked = lab.tracked()
-    tree = expected_tree(lab, tracked, modules, panels, overlay)
+    tree = expected_tree(lab, tracked, modules, panels)
     stamp_path = dest.parent / f"{dest.name}.stamp.json"
     try:
         previous = json.loads(stamp_path.read_text(encoding="utf-8"))
@@ -613,10 +657,12 @@ def prepare_tree(lab: Lab, dest: Path, modules: list[Module], panels: bool = Fal
         for rel, generated in mb1_generate(lab, dest, modules).items():
             tree[rel] = ("edit", generated)
             stamp[rel] = sha256(generated)
-    elif SIDECAR in tree and tree[SIDECAR][0] == "edit" and (dest / UI_GENERATOR).is_file():
-        generated = run_ui_generator(dest)
-        tree[UI_CATALOGUE] = ("edit", generated)
-        stamp[UI_CATALOGUE] = sha256(generated)
+    elif ((SIDECAR in tree and tree[SIDECAR][0] == "edit") or ships_presentation(lab.dir, modules)) \
+            and (dest / UI_GENERATOR).is_file():
+        generated, studio = generate_ui(dest)
+        for rel, data in {UI_CATALOGUE: generated, **studio}.items():
+            tree[rel] = ("edit", data)
+            stamp[rel] = sha256(data)
     # Ninja rebuilds by mtime. Files that differ from the pin (now or in the last run) get a fresh
     # mtime when their content changed since the last run, and keep the recorded one otherwise.
     now = time.time_ns()
@@ -1467,98 +1513,17 @@ def npm_install(scratch: Path, sub: str) -> None:
     stamp_path.write_text(json.dumps(stamps), encoding="utf-8")
 
 
-def overlay_files(root: Path = ROOT) -> dict[str, Path]:
-    """Studio overlay files under tools/studio/, by lab-relative path (only apps/studio/src/**)."""
-    base = root / STUDIO_OVERLAY
-    found = {}
-    for here, dirs, files in os.walk(base / "apps"):
-        for name in files:
-            path = Path(here) / name
-            found[path.relative_to(base).as_posix()] = path
-    return dict(sorted(found.items()))
-
-
-def overlay_variant_files(root: Path = ROOT) -> dict[str, Path]:
-    """Reviewed alternative full copies, keyed by base digest and lab-relative path."""
-    base = root / STUDIO_OVERLAY / "variants"
-    return {path.relative_to(base).as_posix(): path
-            for path in sorted(base.rglob("*")) if path.is_file()}
-
-
-def load_overlay(lab: Lab, root: Path | None = None) -> dict[str, bytes]:
-    """The workshop Studio files for the app tree. Refuses when a pinned file they replace differs
-    from the one BASE.json was taken from (a pin bump that touched it), or the overlay strays."""
-    root = lab.root if root is None else root
-    files = overlay_files(root)
-    variants_on_disk = overlay_variant_files(root)
-    manifest = root / STUDIO_OVERLAY / "BASE.json"
-    if not files and not variants_on_disk and not manifest.exists():
-        return {}
-    try:
-        data = json.loads(manifest.read_text(encoding="utf-8"))
-        base = data["files"]
-        variants = data.get("variants", {})
-    except (OSError, ValueError, KeyError, TypeError):
-        raise Refused(f"{STUDIO_OVERLAY}/BASE.json is missing or unreadable")
-    if not isinstance(base, dict):
-        raise Refused(f"{STUDIO_OVERLAY}/BASE.json files must be a mapping")
-    stray = [rel for rel in files if not rel.startswith(STUDIO_PREFIX)]
-    unlisted = [rel for rel in files if rel not in base]
-    if stray or unlisted:
-        raise Refused(f"{STUDIO_OVERLAY} holds files outside {STUDIO_PREFIX} or missing from BASE.json: "
-                      + ", ".join((stray + unlisted)[:8]))
-    for rel, digest in base.items():
-        if (not rel.startswith(STUDIO_PREFIX) or "\\" in rel or ":" in rel
-                or any(part in ("", ".", "..") for part in rel.split("/"))):
-            raise Refused(f"BASE.json requires normalized {STUDIO_PREFIX} paths: {rel}")
-        if digest is not None and (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
-            raise Refused(f"BASE.json invalid SHA-256: {rel}")
-    missing = sorted(set(base) - set(files))
-    if missing:
-        raise Refused("BASE.json lists missing overlay files: " + ", ".join(missing))
-    # Each alternative is explicitly reviewed for one exact upstream SHA-256.
-    if not isinstance(variants, dict):
-        raise Refused("BASE.json variants must be a mapping")
-    expected_variants = set()
-    for rel, digests in variants.items():
-        if (rel not in base or not isinstance(digests, list) or not digests
-                or any(not isinstance(d, str) or not re.fullmatch(r"[0-9a-f]{64}", d)
-                       or d == base[rel] for d in digests)
-                or len(set(digests)) != len(digests)):
-            raise Refused(f"BASE.json invalid variant declaration: {rel}")
-        expected_variants.update(f"{d}/{rel}" for d in digests)
-    if expected_variants != set(variants_on_disk):
-        raise Refused("BASE.json variant files differ: " +
-                      ", ".join(sorted(expected_variants ^ set(variants_on_disk))[:8]))
-    stale = []
-    selected = dict(files)
-    for rel, digest in base.items():
-        pinned = lab.dir / rel
-        now = sha256(pinned.read_bytes()) if pinned.is_file() else None
-        if now == digest:
-            continue
-        if now in variants.get(rel, []):
-            selected[rel] = variants_on_disk[f"{now}/{rel}"]
-        else:
-            stale.append(rel)
-    if stale:
-        raise Refused(f"the pin ({lab.sha7}) changed Studio files the workshop overlay replaces; rebase "
-                      f"{STUDIO_OVERLAY}/ onto them, then run `wstest studio-diff --update-base`:\n  "
-                      + "\n  ".join(stale))
-    return {rel: path.read_bytes() for rel, path in selected.items()}
-
-
 def prepare_app_tree(lab: Lab, modules: list[Module]) -> tuple[Path, dict]:
     scratch = lab.root / "build" / f"app-{lab.sha7}"
-    return scratch, prepare_tree(lab, scratch, modules, panels=True, keep=APP_KEEP,
-                                 overlay=load_overlay(lab))
+    return scratch, prepare_tree(lab, scratch, modules, panels=True, keep=APP_KEEP)
+
 
 
 def refresh_app_files(lab: Lab, scratch: Path, modules: list[Module], tracked: list[str]) -> dict:
     """Re-apply only the edited files (panels, sidecar, regenerated catalogue) to a prepared app tree."""
     if mb1_pin(lab.dir):
         return prepare_app_tree(lab, modules)[1]
-    tree = expected_tree(lab, tracked, modules, panels=True, overlay=load_overlay(lab))
+    tree = expected_tree(lab, tracked, modules, panels=True)
     try:
         for rel, (kind, source) in tree.items():
             if kind == "edit":
@@ -1567,8 +1532,10 @@ def refresh_app_files(lab: Lab, scratch: Path, modules: list[Module], tracked: l
                     continue  # unchanged: keep its mtime so the dev server does not reload for nothing
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(source)
-        if SIDECAR in tree and (scratch / UI_GENERATOR).is_file():
-            tree[UI_CATALOGUE] = ("edit", run_ui_generator(scratch))
+        if (SIDECAR in tree or ships_presentation(lab.dir, modules)) and (scratch / UI_GENERATOR).is_file():
+            generated, studio = generate_ui(scratch)
+            tree[UI_CATALOGUE] = ("edit", generated)
+            tree.update({rel: ("edit", data) for rel, data in studio.items()})
         verify_scratch(scratch, tree, APP_KEEP)
     except Refused as error:
         if "scratch tree differs" not in str(error):
@@ -1643,9 +1610,6 @@ def watched(modules: list[Module]) -> dict[str, int]:
         for name in (PANEL_FILE, "presentation.json"):
             path = m.folder / name
             state[str(path)] = path.stat().st_mtime_ns if path.is_file() else 0
-    for path in [*overlay_files().values(), *overlay_variant_files().values(),
-                 ROOT / STUDIO_OVERLAY / "BASE.json"]:  # workshop Studio edits
-        state[str(path)] = path.stat().st_mtime_ns if path.is_file() else 0
     return state
 
 
@@ -1692,48 +1656,6 @@ def cmd_ui(args) -> int:
         return 0
     finally:
         stop_process(proc)
-
-
-# --------------------------------------------------------------------------- studio overlay and shot
-
-def studio_patch(lab: Lab, root: Path = ROOT) -> str:
-    """The overlay as a unified diff against the pinned lab (for review; never applied by the harness)."""
-    out = []
-    for rel, content in load_overlay(lab, root).items():
-        pinned = lab.dir / rel
-        old = pinned.read_text(encoding="utf-8").splitlines(keepends=True) if pinned.is_file() else []
-        new = content.decode("utf-8").replace("\r\n", "\n").splitlines(keepends=True)
-        out += difflib.unified_diff(old, new, f"a/{rel}" if old else "/dev/null", f"b/{rel}")
-    header = ("SPDX-License-Identifier: GPL-3.0-only\n"
-              "Workshop Studio overlay against the lab at LAB_PIN, generated by `wstest studio-diff`; "
-              "see README.md.\n\n")
-    return header + "".join(out)
-
-
-def cmd_studio_diff(args) -> int:
-    lab = Lab()
-    lab.fetch(git_deps=args.git_deps)
-    folder = ROOT / STUDIO_OVERLAY
-    if args.update_base:
-        # A two-base transition must not silently discard a reviewed variant.
-        if overlay_variant_files():
-            raise Refused("reviewed Studio variants exist; consolidate the selected copy and manifest "
-                          "explicitly before studio-diff --update-base")
-        manifest = folder / "BASE.json"
-        if manifest.is_file() and json.loads(manifest.read_text(encoding="utf-8")).get("variants"):
-            raise Refused("reviewed Studio variants declared; consolidate before studio-diff --update-base")
-        files = overlay_files()
-        base = {rel: (sha256((lab.dir / rel).read_bytes()) if (lab.dir / rel).is_file() else None)
-                for rel in files}
-        text = json.dumps({"SPDX-License-Identifier": "GPL-3.0-only", "lab_commit": lab.sha, "files": base},
-                          indent=2) + "\n"
-        (folder / "BASE.json").write_text(text, encoding="utf-8")
-        log(f"wrote {STUDIO_OVERLAY}/BASE.json for lab {lab.sha7}")
-    load_overlay(lab)  # refuses a stale base: the patch must not hide a pin change
-    patch = studio_patch(lab)
-    (folder / "lab.patch").write_text(patch, encoding="utf-8")
-    log(f"wrote {STUDIO_OVERLAY}/lab.patch ({patch.count(chr(10))} lines, {len(overlay_files())} files)")
-    return 0
 
 
 SHOT_JS = r"""
@@ -1935,11 +1857,6 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--out", help="PNG path (default build/shots/<name>[-dark].png)")
     p.add_argument("--port", type=int, default=0, help="dev-server port (default: a free one)")
     p.set_defaults(func=cmd_shot)
-    p = sub.add_parser("studio-diff", help="regenerate tools/studio/lab.patch from the overlay copies")
-    p.add_argument("--git-deps", action="store_true")
-    p.add_argument("--update-base", action="store_true",
-                   help="after rebasing the copies onto a new pin, rewrite BASE.json from it")
-    p.set_defaults(func=cmd_studio_diff)
     p = sub.add_parser("scope")
     p.add_argument("--base")
     p.add_argument("--head")

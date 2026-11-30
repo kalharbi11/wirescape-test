@@ -3,7 +3,7 @@
 // divide or multiply the C2 beat (one beat per input edge), from a `clock` cable or the transport.
 #pragma once
 #include "wirescape_sdk.h"
-#include "beat_clock.h"
+#include <wirescape/beat_clock.h>
 #include <algorithm>
 #include <array>
 #include <cmath>

@@ -13,7 +13,7 @@ One row per folder in `modules/`. Specs are in lab
 | `function_envelope` | `essentials.function_envelope` | override | §4.1 Trigger mode, `hold`, `delay` | MOD-1 (#5) | 1 | T1; T2 waits for the next pin (LR-10, fixed in lab #683) |
 | `adsr` | `essentials.adsr` | override | §4.1 `delay` | MOD-2 (#6) | 1 | T1; T2 waits for the next pin (LR-9, fixed in lab #683) |
 | `random` | `essentials.random` | new | §4.2 (starts from lab `sdk/examples/random_source`) | MOD-3 (#7), MOD-3a (#13) | 1 | T1 |
-| `clock_divmult` | `essentials.clock_divmult` | new | §4.3 | MOD-4 (#14) | 1 | T1; SDK-1 (`beat_clock.h`), [LR-8](../LAB_REQUESTS.md) |
+| `clock_divmult` | `essentials.clock_divmult` | new | §4.3 | MOD-4 (#14) | 1 | T1; SDK `beat_clock.h` (LR-8 done) |
 | `macro` | `essentials.macro` | new | §3.1 | MOD-5 (#8) | 1 | T1 |
 | `guttr` | `guttr` | new | owner package (lab `docs/context/future_modules/guttur`) | GUTTR (#38) | — | T1 |
 | `rhythm_lanes` | `sequencing.rhythm_lanes` | new | §4.4 (original design) | MOD-6 (#25) | 2 | T1 |

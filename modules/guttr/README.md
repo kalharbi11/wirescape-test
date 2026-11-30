@@ -141,7 +141,7 @@ standalone package. The original port comparison is historical; see DESIGN.md.
 `tables.h`, `room.h`, `singer.h`, `engine.h`), `tests.cpp`, `demos/` (a chord with release and tail; a
 low textured note; four notes through `host.keyboard` with pitch modulating each note's vowel),
 `presentation.json` (catalogue entry), `panel.json` (Studio panel layout, eight numbered sections),
-`module.json` (until lab MB2). The panel uses the merged workshop Studio overlay (#54); render it with
+`module.json` (until lab MB2). The panel uses the lab Studio's grid, slider and band features (lab UI-1); render it with
 `python tools/wstest.py shot guttr` (add `--dark` for the dark theme), without launching devices.
 
 ```sh

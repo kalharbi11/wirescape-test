@@ -23,7 +23,7 @@ MOD-3 (lab `proposals/0024` §4.2), starting from the lab's `sdk/examples/random
 | 4 | `clock_ppq` | 1–24 | 1 | `STEPPED\|AUTOMATABLE` |
 
 ## Behaviour
-- **The beat** follows lab 0024 §4.0 C2 (`beat_clock.h`).
+- **The beat** follows lab 0024 §4.0 C2 (`<wirescape/beat_clock.h>` from the lab SDK).
   - **With a `clock` cable:** edges count beats. Between edges the beat is interpolated from the last
     period, never reaching the next edge's beat early. It holds after two periods with no edge.
   - **Without one:** the transport drives it, locked while playing and free-running at its BPM while

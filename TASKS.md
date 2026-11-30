@@ -41,9 +41,9 @@ board. Claim by hand only after removing `agent/queued`.
 | **A: workshop CI** | CI-app-smoke #23 (PR #61) → CI-windows-app #24 | `tools/**`, workflows, tools docs | #61 active; preserve its claim. G's pin PR #57 merged. One shared-tool writer. |
 | **I: batch B effects** | MOD-9-delay [#62](https://github.com/kalharbi11/wirescape-test/issues/62) → MOD-9-reverb [#63](https://github.com/kalharbi11/wirescape-test/issues/63) | `modules/delay/**`, then `modules/reverb/**`, own index rows | Unassigned. After MOD-7 completes (#40 and #47 merge). |
 | **J: batch B dynamics and sound** | MOD-9-quad_vca [#64](https://github.com/kalharbi11/wirescape-test/issues/64) → MOD-9-chaos_lite [#65](https://github.com/kalharbi11/wirescape-test/issues/65) → MOD-9-spectral [#66](https://github.com/kalharbi11/wirescape-test/issues/66) | Those three module folders and own index rows | Unassigned. Same MOD-7 gate; may run alongside I. |
-| **K: MB2 pin and stereo evidence** | [#78](https://github.com/kalharbi11/wirescape-test/issues/78) | `LAB_PIN` and pin integration evidence | **Released** (#85 merged as `a55ce53`). Unassigned. Lab MB2 #725 and V2 #758 merged. **Pin range (Architect, 2026-11-28):** lab `1e2ea1d` through `6d50a9f`. #85's ModuleCard variant covers exactly that range; lab SC2 `044490c` changes `ModuleCard.ts` and `app.css` again, so a later pin makes `ui`/`app`/`shot` (and the panel smoke) refuse until lab UI-1 #784 lands and bundle O drops the overlay, or a second reviewed variant exists. Check the serial tooling queue before claiming. |
+| **K: MB2 pin and stereo evidence** | [#78](https://github.com/kalharbi11/wirescape-test/issues/78) | `LAB_PIN` and pin integration evidence | **Released** (#85 merged as `a55ce53`). Unassigned. Lab MB2 #725 and V2 #758 merged. The old pin range limit (`1e2ea1d`–`6d50a9f`) no longer applies: the overlay was deleted in #94 (bundle O task 1). Check the serial tooling queue before claiming. |
 | **P: pin upkeep** (lab 0026 §13.3) | PIN-AUTO → PIN-CLEAN → a "promotable at" column in `modules/README.md` | `tools/**`, `.github/workflows/**`, `LAB_PIN` | After K (#78) merges. Serial tooling queue |
-| **O: overlay upkeep** | delete the LR-1 overlay → UI-GALLERY (`ui --all`, `shot --all`) | `tools/studio/**`, `tools/wstest.py` | After the pin includes lab UI-1 (lab #784). One folder and patch per feature starts with XU1's first feature. Serial tooling queue |
+| **O: overlay upkeep** | ~~delete the LR-1 overlay~~ (done in #94, with the pin bump to lab `be8b213`) → UI-GALLERY (`ui --all`, `shot --all`) | `tools/wstest.py` | Task 1 done. One folder and patch per feature starts with XU1's first feature. Serial tooling queue |
 | **XU1: UI flexibility** (experiment) | accent colour (LR-4) → module presets (LR-3) | `tools/studio/**`, one module's `panel.json` | After O. `owner-decides` on colours and on where presets appear |
 | **XD1: Daisy, build only** (experiment) | VCA linked against pinned libDaisy with an arena `ws2_host` (compile facts: lab `facts/repo/cortex-m7`) → VCO → VCF → VCA firmware image → FINDINGS (linked flash and RAM, libm and soft-float pulled in, what `ws2_host` must provide) | `experiments/daisy/**`, one `x0` workflow | After K. Serial tooling queue for the workflow task |
 | **XP1: patch compiler prototype** (experiment) | three patches without feedback edges to a static schedule → linux-x64 render byte-equal to `wirescape_render`, or the first differing frame and its cause → refusal list and FINDINGS | `experiments/compile/**`, the `x0` workflow | After XD1's workflow task (shared workflow file) |
@@ -59,8 +59,7 @@ flag-only batches A and B as one lab PR per batch. Each needs T0 and T1 green at
 - The bump picks up lab MB1 (first MB1 pin, with the #18 compatibility), the #683 fixes for LR-9 and
   LR-10, and the #724 fixes.
 - Run T0 and T1 on every module, including GUTTR.
-- Check that the five Studio overlay BASE files still match at the new pin. If one changed, rebase the
-  overlay in A's serial queue; never refresh hashes blindly.
+- (The Studio overlay was deleted in #94; there are no BASE files to check.)
 - Then rebase #40 and #47 on the new main and re-run their exact-head T0/T1. If their original sessions
   are idle, record the handoff on the PR.
 - #47's active MIDI render coverage waits for lab #722 (LR-13). The idle demo is acceptable until then.
