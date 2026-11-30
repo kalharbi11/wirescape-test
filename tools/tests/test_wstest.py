@@ -443,6 +443,38 @@ class PresentationTests(FakeLab):
         self.assertEqual(json.loads((scratch / wstest.UI_CATALOGUE).read_text()),
                          ["essentials.existing", "test.thing"])
 
+    def test_pres_generator_panel_and_preset_outputs_are_accepted(self):
+        """The pin's own generator writes panels/<id>.json, panels/index.json and presets/index.json
+        from the staged folders (A123). Exactly those files are allowed to differ; nothing else."""
+        gen = self.FOLDER_GENERATOR + (
+            "panels = root / 'apps/studio/public/panels'\n"
+            "panels.mkdir(parents=True, exist_ok=True)\n"
+            "(panels / 'index.json').write_text(json.dumps(['test.thing']) + '\\n')\n"
+            "(panels / 'test.thing.json').write_text('{\"width\": 1}\\n')\n"
+            "presets = root / 'apps/studio/public/presets'\n"
+            "presets.mkdir(parents=True, exist_ok=True)\n"
+            "(presets / 'index.json').write_text('[]\\n')\n")
+        write(self.upstream / wstest.UI_GENERATOR, gen)
+        git(self.upstream, "commit", "-qam", "PRES generator writing panels")
+        sha = git(self.upstream, "rev-parse", "HEAD").strip()
+        write(self.root / "LAB_PIN", f"repo=example/lab\ncommit={sha}\npinned=2026-11-30\n")
+        lab = wstest.Lab(self.root)
+        lab.fetch()
+        m = self.thing({"id": "test.thing", "name": "Thing"})
+        scratch = self.root / "build/scratch-pres2"
+        wstest.prepare_tree(lab, scratch, [m])  # must not refuse
+        self.assertTrue((scratch / wstest.PANELS_DIR / "test.thing.json").is_file())
+        self.assertEqual(wstest.refresh_app_files(lab, scratch, [m], lab.tracked()) is not None, True)
+        # a generator that also touches an unrelated file is still refused
+        write(self.upstream / wstest.UI_GENERATOR, gen + "(root / 'README.md').write_text('x')\n")
+        git(self.upstream, "commit", "-qam", "bad")
+        sha = git(self.upstream, "rev-parse", "HEAD").strip()
+        write(self.root / "LAB_PIN", f"repo=example/lab\ncommit={sha}\npinned=2026-11-30\n")
+        lab = wstest.Lab(self.root)
+        lab.fetch()
+        with self.assertRaises(wstest.Refused):
+            wstest.prepare_tree(lab, self.root / "build/scratch-pres3", [m])
+
     def test_pre_pres_pin_is_not_detected(self):
         self.assertFalse(wstest.folder_presentation_pin(self.lab.dir))
 
@@ -476,164 +508,30 @@ class PresentationTests(FakeLab):
             wstest.prepare_tree(lab, self.root / "build/s3", [self.thing({"id": "test.thing"})])
 
 
-class StudioOverlayTests(FakeLab):
-    """tools/studio/: the workshop Studio overlay reaches the app tree only."""
+class NoOverlayTests(FakeLab):
+    """Lab UI-1 took the workshop Studio overlay: `ui`, `app` and `shot` run the pinned Studio
+    unmodified and never refuse because a pinned Studio file changed."""
     SRC = "apps/studio/src/panels/layouts.ts"
-    NEW = "apps/studio/src/panels/widgets/Slider.ts"
 
     def setUp(self):
         super().setUp()
         pinned = self.lab.dir / self.SRC
         pinned.parent.mkdir(parents=True, exist_ok=True)
         write(pinned, "// pinned\n")
-        git(self.lab.dir, "add", "-f", ".")  # a tracked file the overlay replaces
+        git(self.lab.dir, "add", "-f", ".")  # make the file part of the pin's tracked tree
         git(self.lab.dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "x")
-        self.overlay = self.root / wstest.STUDIO_OVERLAY
-        write(self.overlay / self.SRC, "// overlay\n")
-        write(self.overlay / self.NEW, "// new widget\n")
-        self.base()
 
-    def base(self, extra=None):
-        # hash the bytes on disk: write() translates newlines on Windows
-        files = {self.SRC: wstest.sha256((self.lab.dir / self.SRC).read_bytes()), self.NEW: None, **(extra or {})}
-        write(self.overlay / "BASE.json", json.dumps({"lab_commit": self.lab.sha, "files": files}))
-
-    def test_app_tree_gets_the_overlay_and_t0_tree_does_not(self):
-        m = self.new_module()
-        app = self.root / "build/app"
-        wstest.prepare_tree(self.lab, app, [m], panels=True, keep=wstest.APP_KEEP,
-                            overlay=wstest.load_overlay(self.lab))
-        self.assertEqual((app / self.SRC).read_text(), "// overlay\n")
-        self.assertEqual((app / self.NEW).read_text(), "// new widget\n")
-        # T0/T1/T2 path: prepare_tree is called without an overlay; the tree equals the one without tools/studio
-        with_dir = wstest.prepare_tree(self.lab, self.root / "build/t0a", [m])
-        t0 = self.root / "build/t0a"
-        self.assertEqual((t0 / self.SRC).read_text(), "// pinned\n")
-        self.assertFalse((t0 / self.NEW).exists())
-        import shutil
-        shutil.rmtree(self.overlay)
-        without = wstest.prepare_tree(self.lab, self.root / "build/t0b", [m])
-        self.assertEqual(sorted(with_dir), sorted(without))
-        self.assertEqual({k: v for k, v in with_dir.items() if v[0] == "edit"},
-                         {k: v for k, v in without.items() if v[0] == "edit"})
-        for rel in with_dir:
-            self.assertEqual((t0 / rel).read_bytes(), (self.root / "build/t0b" / rel).read_bytes())
-
-    def test_prepare_app_tree_applies_overlay(self):
+    def test_app_tree_holds_the_pinned_studio_file_even_with_a_stale_overlay_dir(self):
+        stale = self.root / "tools/studio"
+        write(stale / self.SRC, "// overlay\n")
+        write(stale / "BASE.json", json.dumps({"lab_commit": "0" * 40, "files": {self.SRC: "0" * 64}}))
         scratch, _ = wstest.prepare_app_tree(self.lab, [self.new_module()])
-        self.assertEqual((scratch / self.SRC).read_text(), "// overlay\n")
+        self.assertEqual((scratch / self.SRC).read_bytes(), (self.lab.dir / self.SRC).read_bytes())
 
-    def test_changed_base_file_is_refused_with_its_name(self):
-        write(self.lab.dir / self.SRC, "// pinned, then edited\n")  # as if a pin bump changed it
-        with self.assertRaisesRegex(wstest.Refused, "(?s)changed Studio files.*layouts.ts"):
-            wstest.prepare_app_tree(self.lab, [self.new_module()])
-
-    def test_file_added_by_the_pin_is_refused(self):
-        write(self.lab.dir / self.NEW, "// the pin grew this\n")
-        with self.assertRaisesRegex(wstest.Refused, "Slider.ts"):
-            wstest.load_overlay(self.lab)
-
-    def test_overlay_file_missing_from_base_or_outside_studio_is_refused(self):
-        write(self.overlay / "apps/studio/src/extra.ts", "x\n")
-        with self.assertRaisesRegex(wstest.Refused, "missing from BASE.json"):
-            wstest.load_overlay(self.lab)
-        (self.overlay / "apps/studio/src/extra.ts").unlink()
-        write(self.overlay / "apps/desktop/main.ts", "x\n")
-        self.base({"apps/desktop/main.ts": None})
-        with self.assertRaisesRegex(wstest.Refused, "outside apps/studio/src/"):
-            wstest.load_overlay(self.lab)
-
-    def test_base_requires_mapping_and_exact_normalized_file_set(self):
-        base = self.overlay / "BASE.json"
-        for value in ([], None, "invalid"):
-            write(base, json.dumps({"files": value}))
-            with self.assertRaisesRegex(wstest.Refused, "mapping"):
-                wstest.load_overlay(self.lab)
-        self.base({"apps/studio/src/../outside.ts": None})
-        with self.assertRaisesRegex(wstest.Refused, "normalized"):
-            wstest.load_overlay(self.lab)
-        self.base()
-        (self.overlay / self.NEW).unlink()
-        with self.assertRaisesRegex(wstest.Refused, "missing overlay"):
-            wstest.load_overlay(self.lab)
-        (self.overlay / self.SRC).unlink()
-        with self.assertRaisesRegex(wstest.Refused, "missing overlay"):
-            wstest.load_overlay(self.lab)
-
-    def test_refresh_reverts_removed_overlay_files(self):
-        m = self.new_module()
-        scratch, _ = wstest.prepare_app_tree(self.lab, [m])
-        (self.overlay / self.NEW).unlink()
-        (self.overlay / self.SRC).unlink()
-        write(self.overlay / "BASE.json", json.dumps({"files": {}}))
-        wstest.refresh_app_files(self.lab, scratch, [m], self.lab.tracked())
-        self.assertEqual((scratch / self.SRC).read_text(), "// pinned\n")
-        self.assertFalse((scratch / self.NEW).exists())
-
-    def test_refresh_follows_overlay_edits_and_keeps_installs(self):
-        m = self.new_module()
-        scratch, _ = wstest.prepare_app_tree(self.lab, [m])
-        write(scratch / "apps/studio/node_modules/x/index.js", "// installed")
-        tracked = self.lab.tracked()
-        write(self.overlay / self.SRC, "// overlay v2\n")
-        wstest.refresh_app_files(self.lab, scratch, [m], tracked)
-        self.assertEqual((scratch / self.SRC).read_text(), "// overlay v2\n")
-        self.assertTrue((scratch / "apps/studio/node_modules/x/index.js").is_file())
-
-    def test_watcher_covers_overlay_files(self):
-        watched = wstest.watched([])
-        for rel, path in wstest.overlay_files().items():
-            self.assertIn(str(path), watched, rel)
-        self.assertEqual(sorted(wstest.overlay_files(self.root)), sorted([self.SRC, self.NEW]))
-
-    def test_reviewed_variant_is_selected_by_exact_digest(self):
-        manifest = self.overlay / "BASE.json"
-        base = json.loads(manifest.read_text())
-        pinned = self.lab.dir / self.SRC
-        old = pinned.read_bytes()
-        write(pinned, "// reviewed upstream\n")
-        digest = wstest.sha256(pinned.read_bytes())
-        base["variants"] = {self.SRC: [digest]}
-        write(manifest, json.dumps(base))
-        variant = self.overlay / "variants" / digest / self.SRC
-        write(variant, "// reviewed upstream + overlay\n")
-        self.assertEqual(wstest.load_overlay(self.lab)[self.SRC], variant.read_bytes())
-        self.assertIn("+// reviewed upstream + overlay", wstest.studio_patch(self.lab, self.root))
-        scratch, _ = wstest.prepare_app_tree(self.lab, [self.new_module()])
-        self.assertEqual((scratch / self.SRC).read_bytes(), variant.read_bytes())
-        write(variant, "// edited variant\n")
-        wstest.refresh_app_files(self.lab, scratch, [self.new_module()], self.lab.tracked())
-        self.assertEqual((scratch / self.SRC).read_bytes(), variant.read_bytes())
-        pinned.write_bytes(old)
-        self.assertEqual(wstest.load_overlay(self.lab)[self.SRC], (self.overlay / self.SRC).read_bytes())
-        write(pinned, "// unknown upstream\n")
-        with self.assertRaisesRegex(wstest.Refused, "changed Studio files"):
-            wstest.load_overlay(self.lab)
-        pinned.write_bytes(old)
-        variant.unlink()
-        with self.assertRaisesRegex(wstest.Refused, "variant"):
-            wstest.load_overlay(self.lab)
-
-    def test_variant_manifest_rejects_unlisted_or_invalid_paths(self):
-        manifest = self.overlay / "BASE.json"
-        base = json.loads(manifest.read_text())
-        for variants in ([], {self.SRC: ["../unsafe"]},
-                         {"apps/studio/src/../unsafe": ["a" * 64]},
-                         {self.SRC: [base["files"][self.SRC]]}):
-            write(manifest, json.dumps({**base, "variants": variants}))
-            with self.assertRaisesRegex(wstest.Refused, "variant"):
-                wstest.load_overlay(self.lab)
-        write(manifest, json.dumps(base))
-        write(self.overlay / "variants" / ("a" * 64) / self.SRC, "// unlisted\n")
-        with self.assertRaisesRegex(wstest.Refused, "variant"):
-            wstest.load_overlay(self.lab)
-
-    def test_studio_diff_patch_applies_to_the_pin(self):
-        patch = wstest.studio_patch(self.lab, self.root)
-        write(self.root / "p.patch", patch)
-        git(self.lab.dir, "apply", "--check", str(self.root / "p.patch"))
-        self.assertIn("+// overlay", patch)
-        self.assertIn("--- /dev/null", patch)
+    def test_no_overlay_api_remains(self):
+        for name in ("load_overlay", "overlay_files", "overlay_variant_files", "studio_patch",
+                     "cmd_studio_diff", "STUDIO_OVERLAY"):
+            self.assertFalse(hasattr(wstest, name), name)
 
 
 class ShotTests(unittest.TestCase):
@@ -672,13 +570,6 @@ class ShotTests(unittest.TestCase):
                 self.assertEqual(wstest.cmd_shot(args), 1)
                 self.assertIn("http://127.0.0.1:12345/", run.call_args.args[0])
                 stop.assert_called_once_with(server)
-
-
-class RealOverlayTests(unittest.TestCase):
-    def test_committed_base_matches_committed_copies(self):
-        base = json.loads((wstest.ROOT / wstest.STUDIO_OVERLAY / "BASE.json").read_text())["files"]
-        self.assertEqual(sorted(base), sorted(wstest.overlay_files()))
-        self.assertTrue(all(rel.startswith(wstest.STUDIO_PREFIX) for rel in base))
 
 
 class S0OthersTests(unittest.TestCase):

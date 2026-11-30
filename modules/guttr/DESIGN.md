@@ -226,10 +226,9 @@ polyphonic post-grit routing.
 ## Limitations
 Lab-facing gaps are rows in [`LAB_REQUESTS.md`](../../LAB_REQUESTS.md) (rule 2 of AGENTS.md); none is filed in
 the lab unless the owner asks. Each bullet names its row. The module has no code workaround for any of them.
-- **`panel.json` needs the merged workshop Studio overlay** (`tools/studio`, applied by `wstest ui`,
-  `wstest app` and `wstest shot`; [PR #54](https://github.com/kalharbi11/wirescape-test/pull/54)). The panel uses grid cells, horizontal sliders, a band and the parameter
-  rail +/-, which the pinned Studio lacks. Without the overlay it does not render as designed. IDs, flags and DSP
-  do not depend on it. [LR-1](../../LAB_REQUESTS.md).
+- **`panel.json` uses grid cells, horizontal sliders, a band and the parameter rail +/-.** The lab's Studio
+  has them since lab UI-1, so the workshop overlay (PR #54) is gone and `wstest ui/app/shot` run the pinned
+  Studio. IDs, flags and DSP do not depend on the panel. [LR-1](../../LAB_REQUESTS.md) (done).
 - **No module-to-UI telemetry in the lab ABI.** The package's live readouts (active throats, f0, Rd,
   jitter and shimmer %, low-mid cut, limiter reduction) have no channel to Studio, so they were dropped. [LR-2](../../LAB_REQUESTS.md).
 - **Studio presets are hard-coded in lab core code.** A module cannot ship presets, so the 11 texture
