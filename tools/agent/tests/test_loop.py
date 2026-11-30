@@ -73,7 +73,7 @@ class Rules(unittest.TestCase):
     def test_paused_only_board(self):
         for cfg, board in ((dict(CFG, paused=True), None),
                            (CFG, {"number": 1, "labels": ["agent/paused"]})):
-            acts = loop.decide(snap([issue(5)]), cfg, NOW)
+            acts = loop.decide(snap([issue(5)], board=board), cfg, NOW)
             self.assertEqual([a["op"] for a in acts], ["board"])
 
     def test_release_and_start(self):
@@ -115,7 +115,8 @@ class Rules(unittest.TestCase):
                   issue(2, labels=("agent/queued", "agent/ready"), body=block(paths="LAB_PIN"))]
         self.assertEqual(len(ops(loop.decide(snap(serial), CFG, NOW), "dispatch")), 1)
         open_pr = snap(three[:1], prs=[pr(20, 9, files=["modules/m1/x.h"])])
-        self.assertFalse(ops(loop.decide(open_pr, CFG, NOW), "dispatch"))
+        self.assertFalse([a for a in ops(loop.decide(open_pr, CFG, NOW), "dispatch")
+                          if a["workflow"] == "agent-job.yml"])
 
     def test_ci_missing_dispatched(self):
         acts = loop.decide(snap([issue(5, labels=("agent/in-progress",))], [pr(20, 5)]), CFG, NOW)

@@ -1,0 +1,137 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# One agent job (lab ruling A165; docs/AGENT_LOOP.md), dispatched on main by agent-tick.yml.
+# prepare (read token) writes the prompt from trusted text; model (contents: read, no token in its env)
+# runs Claude Code; publish (write token, main's scripts) checks and publishes the result.
+name: agent-job
+run-name: agent-job ${{ inputs.mode }} issue ${{ inputs.issue }} pr ${{ inputs.pr }} sha ${{ inputs.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      issue: {description: Task issue number, required: true, type: string}
+      mode: {description: build | fix | review, required: true, type: choice, options: [build, fix, review]}
+      pr: {description: PR number (fix and review), required: false, type: string, default: '0'}
+      sha: {description: PR head sha (fix and review), required: false, type: string, default: ''}
+      model: {description: Claude model, required: true, type: string}
+
+permissions: {}
+
+concurrency:
+  group: agent-job-${{ inputs.issue }}
+  cancel-in-progress: false
+
+env:
+  ISSUE: ${{ inputs.issue }}
+  MODE: ${{ inputs.mode }}
+  PR: ${{ inputs.pr }}
+  SHA: ${{ inputs.sha }}
+
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {contents: read, issues: read, pull-requests: read, actions: read}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate inputs
+        env:
+          MODEL: ${{ inputs.model }}
+        run: |
+          [[ "$ISSUE" =~ ^[0-9]+$ && "$PR" =~ ^[0-9]+$ && "$MODEL" =~ ^[a-z0-9.-]+$ ]] || exit 1
+          [ "$MODE" = build ] || [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+      - name: Write the prompt (trusted text only)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/prompt"
+          python3 tools/agent/job.py prompt --mode "$MODE" --issue "$ISSUE" --pr "$PR" --sha "$SHA" \
+            --out "$RUNNER_TEMP/prompt/prompt.md"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prompt
+          path: ${{ runner.temp }}/prompt/prompt.md
+          retention-days: 7
+
+  model:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.mode == 'build' && github.sha || inputs.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: prompt
+          path: ${{ runner.temp }}/prompt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install tools (pinned CMake and Ninja, Claude Code)
+        run: |
+          python -m pip install cmake==4.2.3 ninja==1.13.0
+          npm install -g @anthropic-ai/claude-code
+      - name: Run Claude Code
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          MODEL: ${{ inputs.model }}
+          AGENT_OUT: ${{ runner.temp }}/agent-out
+        run: |
+          mkdir -p "$AGENT_OUT"
+          git rev-parse HEAD > "$RUNNER_TEMP/start"
+          git config user.name "wirescape-agent"
+          git config user.email "wirescape-agent@users.noreply.github.com"
+          prompt="$RUNNER_TEMP/prompt/prompt.md"
+          if [ "$MODE" != build ]; then
+            { echo; echo '```diff'; git diff origin/main...HEAD; echo '```'; } >> "$prompt"
+          fi
+          echo "Write your outputs to \$AGENT_OUT ($AGENT_OUT)." >> "$prompt"
+          timeout 55m claude -p --model "$MODEL" --max-turns 200 --dangerously-skip-permissions < "$prompt"
+      - name: Bundle the new commits
+        if: inputs.mode != 'review'
+        env:
+          AGENT_OUT: ${{ runner.temp }}/agent-out
+        run: |
+          start="$(cat "$RUNNER_TEMP/start")"
+          if [ -n "$(git rev-list "$start..HEAD")" ]; then
+            git bundle create "$AGENT_OUT/commits.bundle" HEAD "^$start"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-out
+          path: |
+            ${{ runner.temp }}/agent-out/commits.bundle
+            ${{ runner.temp }}/agent-out/handoff.md
+            ${{ runner.temp }}/agent-out/review.md
+          if-no-files-found: ignore
+          retention-days: 14
+
+  publish:
+    needs: model
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions: {contents: write, issues: write, pull-requests: write, actions: write}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: agent-out
+          path: ${{ runner.temp }}/agent-out
+      - name: Check and publish
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 tools/agent/job.py publish --mode "$MODE" --issue "$ISSUE" --pr "$PR" --sha "$SHA" \
+            --dir "$RUNNER_TEMP/agent-out"

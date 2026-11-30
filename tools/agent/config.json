@@ -1,0 +1,10 @@
+{
+  "SPDX-License-Identifier": "GPL-3.0-only",
+  "slots": 2,
+  "max_jobs_per_day": 12,
+  "max_fix_rounds": 2,
+  "trusted_logins": ["kalharbi11", "github-actions[bot]", "wirescape-agent[bot]"],
+  "serial_paths": ["tools/**", ".github/workflows/**", "LAB_PIN"],
+  "models": {"light": "haiku", "standard": "sonnet", "heavy": "opus"},
+  "paused": false
+}

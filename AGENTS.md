@@ -102,6 +102,13 @@ chat shell does not block this route when the connected tools can read and write
   green at a pin at or after lab MB2 `027db95` (0024 §2.7 as amended by lab 0026 §13.2). After it merges,
   the next pin bump deletes the folder here. The lab PROMO issue names the commit.
 
+## Agent loop (lab A165, 2026-11-30)
+The loop in [`docs/AGENT_LOOP.md`](docs/AGENT_LOOP.md) builds, tests, reviews and merges queued tasks under
+these rules. **To queue a task:** a trusted login files the issue with an `<!-- agent-task -->` block
+(`tier`, `paths`, optional `depends`) and adds `agent/queued`. Labels: `agent/queued` → `agent/ready` →
+`agent/in-progress`, `agent/blocked`, `fix-round/N`, `needs/architect`, `agent/paused` (on the `Agent loop`
+board issue). A person can still claim a task by hand: remove `agent/queued` first, then claim as usual.
+
 ## Experiments (owner, 2026-11-28; lab 0026 §14)
 `experiments/<name>/` holds work that is too experimental for the lab: UI flexibility, a Daisy build, a
 patch compiler, a plugin build. **An experiment answers a question; it does not ship.**
