@@ -4,7 +4,7 @@
 // (`step`). Starts from lab sdk/examples/random_source (MIT): ws::Random per value, Schmitt edges.
 #pragma once
 #include "wirescape_sdk.h"
-#include "beat_clock.h"
+#include <wirescape/beat_clock.h>
 #include <algorithm>
 #include <array>
 #include <cmath>

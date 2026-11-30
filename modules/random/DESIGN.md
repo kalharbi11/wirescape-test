@@ -10,10 +10,8 @@ repository).
 - New: the clocking, which comes from `beat_clock.h`.
 
 ## `beat_clock.h` (C2, C3)
-- **Licence:** `GPL-3.0-only OR MIT`. GPL satisfies lab `wsmod` C2 for files under `modules/`; MIT is
-  what SDK-1 needs (§4.0 C6). Copies must stay byte-identical.
-- **Include guard:** a named one (`WSBEAT_BEAT_CLOCK_H`), not `#pragma once`. Then MOD-4's copy and,
-  later, the SDK's collapse to one definition when one catalogue includes several modules.
+- **From the lab SDK.** `dsp.h` includes `<wirescape/beat_clock.h>` from the pinned lab (MIT). The private
+  copy was deleted at the pin bump of lab #974 (LR-8 done).
 - **Clock mode.**
   - An edge adds 1/`clock_ppq` beat.
   - After two edges, the fraction since the last edge is divided by the last period and capped at
@@ -66,5 +64,4 @@ All fields are little-endian u32 words, in this order:
 The loader validates everything before committing. Future versions return `WS2_UNSUPPORTED`.
 
 ## Limitations
-- **`beat_clock.h` belongs in the lab SDK** (SDK-1). MOD-4 files the `limitation found` issue when it
-  copies the header (§4.0 C6). Until then each module carries its own copy.
+- **`beat_clock.h`** comes from the lab SDK ([LR-8](../../LAB_REQUESTS.md), done). No workaround remains.

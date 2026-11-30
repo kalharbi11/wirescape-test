@@ -47,9 +47,12 @@ and #497 for the additive maps and current-generation stopped Apply gate.
 ## MOD-7 override
 
 Original base: lab commit `c083b26722b5b4d09e3285ab43f93e93be192f4f` (PR #43).
-Integration base: lab commit `3d3db7a64090682a62f220d73baef49709048c87` (PIN-next #35).
+Integration base: lab commit `be8b2132cdb2986700e5f5c6e74570f2273c3ad0` (lab #974 pin bump; it carries A146's global STOP double press
+and A119's hoisted channel handles; earlier base `3d3db7a`, PIN-next #35). `dsp.h` is the pin's file byte for byte
+except the ten `WS2_MODULATABLE` additions below. The text below describes that change; the commit named in it
+is the earlier base.
 The full upstream DSP and new `data.h` from lab #545 are retained; relative to
-this new base, the only DSP source changes
+the base, the only DSP source changes
 are the ten additions of `WS2_MODULATABLE`, preserving automation, stepping,
 IDs, defaults and the per-sample `edge(b,p,i)` read on channel zero. No state
 layout, event semantics, timing or allocation change. Existing double

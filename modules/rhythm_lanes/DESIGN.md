@@ -8,7 +8,7 @@ The two global controls are stepped, setParam/automation only.
 
 ## Timing and decisions not specified by §4.4
 
-- Reuse the unchanged module-local MOD-3 `beat_clock.h` (dual GPL-3.0-only OR MIT), including
+- Use `<wirescape/beat_clock.h>` from the pinned lab SDK (MIT; LR-8 done, behaviour unchanged), including
   clock interpolation and hold, transport/free run and reset. C3 uses 4-beat bars.
 - The first sample initializes a cycle; a reset starts cycle zero immediately. A backward transport
   jump before a lane's start restarts that lane. Forward jumps skip elapsed cycles at the old division
