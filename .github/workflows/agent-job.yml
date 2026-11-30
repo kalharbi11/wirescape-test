@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # One agent job (lab ruling A165; docs/AGENT_LOOP.md), dispatched on main by agent-tick.yml.
 # prepare (read token) writes the prompt from trusted text; model (contents: read, no token in its env)
-# runs Claude Code; publish (write token, main's scripts) checks and publishes the result.
+# runs Claude Code as an unprivileged user, after lab agent-build.yml; publish (write token, main's scripts) checks and publishes the result.
 name: agent-job
 run-name: agent-job ${{ inputs.mode }} issue ${{ inputs.issue }} pr ${{ inputs.pr }} sha ${{ inputs.sha }}
 
@@ -25,6 +25,8 @@ env:
   MODE: ${{ inputs.mode }}
   PR: ${{ inputs.pr }}
   SHA: ${{ inputs.sha }}
+  WORK: /opt/work
+  WORK_OUT: /opt/agent-out
 
 jobs:
   prepare:
@@ -58,7 +60,7 @@ jobs:
   model:
     needs: prepare
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 80
     permissions: {contents: read}
     steps:
       - uses: actions/checkout@v4
@@ -73,38 +75,65 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-      - name: Install tools (pinned CMake and Ninja, Claude Code)
+      - name: Toolchain and the lab at LAB_PIN (trusted, before the model runs)
         run: |
-          python -m pip install cmake==4.2.3 ninja==1.13.0
-          npm install -g @anthropic-ai/claude-code
-      - name: Run Claude Code
-        env:
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          MODEL: ${{ inputs.model }}
-          AGENT_OUT: ${{ runner.temp }}/agent-out
+          set -euo pipefail
+          python -m pip install --quiet cmake==4.2.3 ninja==1.13.0
+          python tools/wstest.py fetch
+          echo "CMAKE_BUILD_PARALLEL_LEVEL=$(nproc)" >> "$GITHUB_ENV"
+      - name: Unprivileged agent user (no sudo) owns a copy of the tree; Claude Code installed there
         run: |
-          mkdir -p "$AGENT_OUT"
-          git rev-parse HEAD > "$RUNNER_TEMP/start"
-          git config user.name "wirescape-agent"
-          git config user.email "wirescape-agent@users.noreply.github.com"
+          set -euo pipefail
+          sudo useradd --create-home --shell /bin/bash agent
+          start="$(git rev-parse HEAD)"; echo "$start" > "$RUNNER_TEMP/start"
           prompt="$RUNNER_TEMP/prompt/prompt.md"
           if [ "$MODE" != build ]; then
             { echo; echo '```diff'; git diff origin/main...HEAD; echo '```'; } >> "$prompt"
           fi
-          echo "Write your outputs to \$AGENT_OUT ($AGENT_OUT)." >> "$prompt"
-          timeout 55m claude -p --model "$MODEL" --max-turns 200 --dangerously-skip-permissions < "$prompt"
-      - name: Bundle the new commits
-        if: inputs.mode != 'review'
+          echo "Write your outputs to \$AGENT_OUT ($WORK_OUT)." >> "$prompt"
+          sudo cp -a "$GITHUB_WORKSPACE" "$WORK"
+          sudo mkdir -p "$WORK_OUT"
+          sudo chown -R agent:agent "$WORK" "$WORK_OUT"
+          sudo -u agent -H git -C "$WORK" config user.name wirescape-agent
+          sudo -u agent -H git -C "$WORK" config user.email wirescape-agent@users.noreply.github.com
+          sudo -u agent -H git config --global --add safe.directory "$WORK"
+          sudo -u agent -H bash -c 'curl -fsSL https://claude.ai/install.sh | bash -s stable' > /dev/null
+      - name: Model run (as the agent user; the transcript is never printed or uploaded)
+        timeout-minutes: 55
         env:
-          AGENT_OUT: ${{ runner.temp }}/agent-out
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          MODEL: ${{ inputs.model }}
+          DISABLE_AUTOUPDATER: '1'
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1'
         run: |
+          set +e
+          export TOOLPATH="$PATH" AGENT_OUT="$WORK_OUT"
+          sudo -u agent -H \
+            --preserve-env=CLAUDE_CODE_OAUTH_TOKEN,MODEL,DISABLE_AUTOUPDATER,CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC,CMAKE_BUILD_PARALLEL_LEVEL,TOOLPATH,WORK,AGENT_OUT \
+            bash -c '
+              export PATH="$HOME/.local/bin:$TOOLPATH"
+              cd "$WORK" || exit 97
+              exec claude -p "Do the task in the piped message." --model "$MODEL" --max-turns 200 \
+                --permission-mode dontAsk \
+                --allowedTools "Read,Edit,Write,Glob,Grep,Bash,TodoWrite" \
+                --disallowedTools "WebFetch,WebSearch,Bash(git push *),Bash(gh *),Bash(curl *),Bash(wget *)"
+            ' < "$RUNNER_TEMP/prompt/prompt.md" > "$RUNNER_TEMP/transcript.txt" 2>&1
+          echo "model exit $?; transcript lines: $(wc -l < "$RUNNER_TEMP/transcript.txt")"
+      - name: Seal the outputs (read as the agent user; nothing it started survives)
+        run: |
+          set -uo pipefail
+          sudo pkill -KILL -u agent || true
+          mkdir -p "$RUNNER_TEMP/agent-out"
           start="$(cat "$RUNNER_TEMP/start")"
-          if [ -n "$(git rev-list "$start..HEAD")" ]; then
-            git bundle create "$AGENT_OUT/commits.bundle" HEAD "^$start"
+          if [ "$MODE" != review ]; then
+            sudo -u agent -H bash -c 'cd "$0" && if [ "$(git rev-list --count "$1"..HEAD)" -gt 0 ]; then
+              git bundle create "$2/commits.bundle" HEAD "^$1"; fi' "$WORK" "$start" "$WORK_OUT"
           fi
+          sudo pkill -KILL -u agent || true
+          for f in commits.bundle handoff.md review.md; do
+            if sudo -u agent test -f "$WORK_OUT/$f"; then sudo -u agent cat "$WORK_OUT/$f" > "$RUNNER_TEMP/agent-out/$f"; fi
+          done
+          ls -l "$RUNNER_TEMP/agent-out"
       - uses: actions/upload-artifact@v4
         with:
           name: agent-out

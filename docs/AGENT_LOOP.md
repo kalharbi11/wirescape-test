@@ -43,8 +43,12 @@ saying why and is otherwise ignored.
 9. Board: the issue `Agent loop` (created if missing) lists ready, in progress, PRs, blocked and jobs today.
 
 ## Safety
-- The model job holds `contents: read` only and no GitHub token in its environment. Only `publish` holds
-  a write token, and it runs `job.py` from `main`.
+- The model job holds `contents: read` only and no GitHub token in its environment. As in lab
+  `agent-build.yml`, Claude Code runs as an unprivileged `agent` user (no sudo) on a copy of the tree,
+  with `--permission-mode dontAsk`, no web tools, no `git push`/`gh`/`curl`/`wget`; its transcript is
+  never printed or uploaded (public logs). Not yet ported: the lab's shell sandbox and egress limit
+  (A153), because local T0 still needs the network for build dependencies.
+- Only `publish` holds a write token, and it runs `job.py` from `main`.
 - `publish` re-checks the task, refuses merges, more than 50 commits and any path outside the block's
   `paths:`, pushes without force (a fix must fast-forward the PR head it was given), and posts a review only
   if its first line names the head. Handoffs are posted under a fixed heading so they never read as a review.
