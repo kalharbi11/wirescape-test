@@ -174,6 +174,42 @@ class Rules(unittest.TestCase):
                                 runs=[job("build", 5, status="in_progress")]), CFG, NOW)
         self.assertEqual([a["op"] for a in acts], ["board"])
 
+    def test_retry_dispatch_not_reblocked_by_older_run(self):
+        # A ready retry whose previous build failed earlier: the new dispatch must not be blocked
+        # in the same pass against the old, completed run.
+        old = job("build", 5, conclusion="failure", created="2026-12-01T10:00:00Z")
+        acts = loop.decide(snap([issue(5, labels=("agent/queued", "agent/ready"))], runs=[old]), CFG, NOW)
+        d = ops(acts, "dispatch")
+        self.assertEqual([(a["workflow"], a["inputs"]["mode"], a["inputs"]["issue"]) for a in d],
+                         [("agent-job.yml", "build", "5")])
+        self.assertFalse([a for a in ops(acts, "label") if "agent/blocked" in a["add"]])
+        self.assertFalse([a for a in ops(acts, "comment") if a["body"].startswith("agent/blocked")])
+
+    def test_retry_replacement_run_evaluated_next_pass(self):
+        # Next tick: the replacement is queued (protected), then if it ends without a PR it blocks.
+        old = job("build", 5, conclusion="failure", created="2026-12-01T10:00:00Z")
+        queued = job("build", 5, status="queued", created="2026-12-01T14:00:00Z")
+        acts = loop.decide(snap([issue(5, labels=("agent/queued", "agent/in-progress"))],
+                                runs=[old, queued]), CFG, NOW)
+        self.assertEqual([a["op"] for a in acts], ["board"])
+        done = job("build", 5, conclusion="failure", created="2026-12-01T14:00:00Z")
+        acts = loop.decide(snap([issue(5, labels=("agent/queued", "agent/in-progress"))],
+                                runs=[old, done]), CFG, NOW)
+        self.assertIn({"op": "label", "issue": 5, "add": ["agent/blocked"], "remove": ["agent/in-progress"]},
+                      acts)
+
+    def test_stale_in_progress_still_blocked_when_another_build_dispatched(self):
+        # Issue 5's latest attempt ended without a PR and nothing was dispatched for it this pass:
+        # it stays blocked, even though issue 7 is dispatched in the same pass.
+        failed = job("build", 5, conclusion="failure", created="2026-12-01T10:00:00Z")
+        acts = loop.decide(snap([issue(5, labels=("agent/queued", "agent/in-progress")),
+                                 issue(7, labels=("agent/queued", "agent/ready"))],
+                                runs=[failed]), CFG, NOW)
+        self.assertEqual([a["inputs"]["issue"] for a in ops(acts, "dispatch")], ["7"])
+        self.assertIn({"op": "label", "issue": 5, "add": ["agent/blocked"], "remove": ["agent/in-progress"]},
+                      acts)
+        self.assertEqual([a["issue"] for a in ops(acts, "label") if "agent/blocked" in a["add"]], [5])
+
     def test_board_lists(self):
         acts = loop.decide(snap([issue(5, labels=("agent/queued", "agent/blocked"))]), CFG, NOW)
         self.assertIn("#5", ops(acts, "board")[0]["body"])

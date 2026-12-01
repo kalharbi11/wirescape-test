@@ -128,9 +128,13 @@ def decide(snap: dict, cfg: dict, now: dt.datetime) -> list[dict]:
         if n in labels:
             labels[n] = (labels[n] | set(add)) - set(remove)
 
+    started_builds: set[int] = set()  # build dispatches made in this pass (rule 3), exempt from rule 8
+
     def dispatch(issue_n, mode, pr_n=0, sha="", tier="standard"):
         nonlocal spent
         spent += 1
+        if mode == "build":
+            started_builds.add(issue_n)
         acts.append({"op": "dispatch", "workflow": JOB_WF, "ref": "main",
                      "inputs": {"issue": str(issue_n), "mode": mode, "pr": str(pr_n), "sha": sha,
                                 "model": cfg["models"][tier]}})
@@ -228,10 +232,13 @@ def decide(snap: dict, cfg: dict, now: dt.datetime) -> list[dict]:
                 elif budget:
                     dispatch(issue_n, "review", n, head, tier_of(issue_n))
 
-        # 8. A build that ended without a PR.
+        # 8. A build that ended without a PR. A build dispatched in this pass is a replacement: the
+        # snapshot's runs are older, so it is judged by the next pass's snapshot instead.
         pr_issues = {int(BRANCH_RE.match(p["branch"])[1]) for p in agent_prs}
         for n in sorted(issues):
             if "agent/in-progress" not in labels[n] or "agent/blocked" in labels[n] or n in pr_issues:
+                continue
+            if n in started_builds:
                 continue
             builds = sorted((j for j in jobs if j["mode"] == "build" and j["issue"] == n),
                             key=lambda j: j["created_at"])
