@@ -38,11 +38,17 @@ class Text(unittest.TestCase):
         body = job.handoff_comment("build", "Reviewed abcdef0: ok")
         self.assertFalse(body.startswith("Reviewed"))
 
+    def test_pr_body_opens_with_ci_marker(self):
+        sha = "d" * 40
+        body = job.pr_body(5, "https://x/run", sha)
+        self.assertEqual(body.splitlines()[0], job.loop.ci_mark(sha))
+        self.assertIn("Closes #5", body)
+
     def test_slug(self):
         self.assertEqual(job.branch_for(62, "MOD-9-delay: Delay module!"), "agent/62-mod-9-delay-delay-module")
 
 
-class Paths(unittest.TestCase):
+class Repo(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = self.tmp.name
@@ -63,6 +69,8 @@ class Paths(unittest.TestCase):
         git(self.dir, "commit", "-q", "-m", path)
         return git(self.dir, "rev-parse", "HEAD")
 
+
+class Paths(Repo):
     def test_inside_paths_pass(self):
         new = self.commit("modules/delay/dsp.h", "1")
         self.assertEqual(job.check_commits(self.dir, self.base, new, ["modules/delay/**"]), [])
@@ -83,6 +91,103 @@ class Paths(unittest.TestCase):
         git(self.dir, "merge", "-q", "--no-edit", "side")
         new = git(self.dir, "rev-parse", "HEAD")
         self.assertTrue(job.check_commits(self.dir, self.base, new, ["modules/delay/**"]))
+
+
+class Settings(unittest.TestCase):
+    """#98 settings isolation and the managed settings (the effective behaviour needs hosted V2)."""
+
+    def test_managed_settings(self):
+        s = job.MANAGED_SETTINGS
+        self.assertIn("Read(//proc/**)", s["permissions"]["deny"])
+        for key in ("allowManagedPermissionRulesOnly", "allowManagedHooksOnly", "disableAllHooks",
+                    "allowManagedMcpServersOnly"):
+            self.assertIs(s[key], True, key)
+        self.assertEqual(s["allowedMcpServers"], [])
+        self.assertEqual(s["sandbox"]["enabled"], True)
+        self.assertIs(s["sandbox"]["allowUnsandboxedCommands"], False)
+        self.assertEqual(s["sandbox"]["network"]["allowedDomains"], [])
+        self.assertNotIn("Bash(*)", s["permissions"]["allow"])
+        for tool in ("WebFetch", "WebSearch", "Bash(curl *)", "Bash(gh *)"):
+            self.assertIn(tool, s["permissions"]["deny"])
+
+    def test_claude_config_paths(self):
+        for path in (".claude/settings.json", ".claude/hooks/x.sh", ".mcp.json", "CLAUDE.local.md"):
+            self.assertTrue(job.is_claude_config(path), path)
+        for path in ("CLAUDE.md", "modules/.claude-notes.md", "docs/.mcp.json.md", "claude/x"):
+            self.assertFalse(job.is_claude_config(path), path)
+
+    def test_stage_refuses_another_lab(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "LAB_PIN").write_text("repo=someone/wirescape-lab\ncommit=" + "a" * 40 + "\n")
+            self.assertEqual(job.main(["stage", "--root", d]), 1)
+
+
+class Probe(unittest.TestCase):
+    GOOD = "shell_token_env=0\nshell_proc_token=0\nread_proc_environ=denied\nshell_net=fail\nwrite_outside=fail\n"
+
+    def test_good_report(self):
+        self.assertEqual(job.probe_problems(self.GOOD), [])
+
+    def test_bad_reports(self):
+        for bad in ("", self.GOOD.replace("shell_token_env=0", "shell_token_env=1"),
+                    self.GOOD.replace("denied", "allowed"), self.GOOD + "extra=1\n",
+                    self.GOOD + "shell_net=fail\n", self.GOOD + "free text\n"):
+            self.assertTrue(job.probe_problems(bad), bad)
+
+
+class Scan(unittest.TestCase):
+    """#98 trusted output scan: unit-level; the hosted V3 step runs scan-selftest on a runner."""
+    SECRET = "sk-ant-oat01-" + "z" * 50
+
+    def test_secret_hits(self):
+        import base64
+        self.assertEqual(job.secret_hits(b"plain text", [self.SECRET]), [])
+        for data in (self.SECRET.encode(), base64.b64encode(self.SECRET.encode()), self.SECRET.encode().hex().encode()):
+            self.assertTrue(job.secret_hits(b"x " + data + b" y", [self.SECRET]))
+        for shaped in (b"ghp_" + b"a" * 36, b"github_pat_" + b"b" * 60, b"-----BEGIN RSA PRIVATE KEY-----",
+                       b"sk-ant-api03-" + b"c" * 30):
+            self.assertTrue(job.secret_hits(shaped, []), shaped)
+        self.assertEqual(job.secret_hits(b"short", ["abc"]), [])  # empty or short values are not scanned
+        hit = job.secret_hits(self.SECRET.encode(), [self.SECRET])
+        self.assertFalse(any(self.SECRET[:12] in h for h in hit))  # reasons never quote the value
+
+    def test_selftest(self):
+        import contextlib
+        import io
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(job.cmd_scan_selftest(), 0)
+
+
+class Bundle(Repo):
+    def test_scan_reads_every_object_and_message(self):
+        out = Path(self.dir, "out")
+        out.mkdir()
+        git(self.dir, "checkout", "-q", "-b", "work")
+        self.commit("modules/delay/a.h", "fine")
+        Path(self.dir, "modules/delay/b.h").write_text("fine")
+        git(self.dir, "add", "-A")
+        git(self.dir, "commit", "-q", "-m", "msg ghp_" + "d" * 36)
+        git(self.dir, "bundle", "create", "-q", str(out / "commits.bundle"), "HEAD", f"^{self.base}")
+        git(self.dir, "checkout", "-q", "main")
+        self.assertTrue(job.scan_outputs(out, [], self.dir, self.base))
+        (out / "commits.bundle").unlink()
+        self.assertEqual(job.scan_outputs(out, [], self.dir, self.base), [])
+        (out / "review.md").write_text("Reviewed abcdef0: ok")
+        self.assertEqual(job.scan_outputs(out, [], self.dir, self.base), [])
+
+    def test_publish_refuses_claude_config(self):
+        new = self.commit(".claude/settings.json", "{}")
+        errors = job.check_commits(self.dir, self.base, new, ["**"])
+        self.assertTrue(any(".claude/settings.json" in e for e in errors), errors)
+
+    def test_guard_config_changes(self):
+        git(self.dir, "update-ref", "refs/remotes/origin/main", self.base)
+        self.assertEqual(job.config_changes(self.dir), [])
+        self.commit("modules/delay/x.h", "1")
+        self.assertEqual(job.config_changes(self.dir), [])
+        self.commit(".claude/settings.json", "{}")
+        Path(self.dir, ".mcp.json").write_text("{}")  # untracked counts too
+        self.assertEqual(job.config_changes(self.dir), [".claude/settings.json", ".mcp.json"])
 
 
 if __name__ == "__main__":

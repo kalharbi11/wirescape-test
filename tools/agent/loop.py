@@ -27,6 +27,25 @@ REVIEW_CHANGES = re.compile(r"Changes requested ([0-9a-f]{7}):\s*$")
 RUN_TITLE = re.compile(r"agent-job (build|fix|review) issue (\d+) pr (\d+) sha ([0-9a-f]*)\s*$")
 BRANCH_RE = re.compile(r"agent/(\d+)-")
 JOB_WF = "agent-job.yml"
+CI_MARK = re.compile(r"<!-- agent-loop:ci ([0-9a-f]{40}) -->\s*$")
+
+
+def ci_mark(sha: str) -> str:
+    """First line of the trusted note that records a t0/t1 dispatch for one head (#98 item 3)."""
+    return f"<!-- agent-loop:ci {sha} -->"
+
+
+def ci_marked(p: dict, bots: set[str]) -> bool:
+    """True when a bot comment, or the bot-written PR body, starts with the marker for this head."""
+    texts = [c["body"] for c in p["comments"] if c["login"] in bots]
+    if p.get("author") in bots:
+        texts.append(p.get("body") or "")
+    for text in texts:
+        first = text.splitlines()[0] if text else ""
+        m = CI_MARK.match(first)
+        if m and m[1] == p["head_sha"]:
+            return True
+    return False
 
 
 # ----------------------------------------------------------------------------- task block, globs
@@ -200,9 +219,10 @@ def decide(snap: dict, cfg: dict, now: dt.datetime) -> list[dict]:
             docs_only = bool(p["files"]) and all(f.endswith(".md") for f in p["files"])
             ci = {wf: _ci(snap["runs"], wf, head) for wf in ("t0", "t1")}
             if not docs_only:
-                for wf, (state, _) in ci.items():
-                    if state == "missing":
-                        acts.append({"op": "dispatch", "workflow": f"{wf}.yml", "ref": p["branch"], "inputs": {}})
+                missing = [f"{wf}.yml" for wf, (state, _) in ci.items() if state == "missing"]
+                # Dispatched runs can take a while to be listed: a marker records the dispatch per head.
+                if missing and not ci_marked(p, bots):
+                    acts.append({"op": "ci", "pr": n, "sha": head, "ref": p["branch"], "workflows": missing})
             green = docs_only or all(s == "green" for s, _ in ci.values())
             red = [r for s, r in ci.values() if s == "red"] if not docs_only else []
             verdicts = [c["body"].splitlines()[0] for c in p["comments"]
@@ -330,6 +350,7 @@ def snapshot(gh: GitHub) -> dict:
         if not BRANCH_RE.match(p["head"]["ref"]) or (p["head"]["repo"] or {}).get("full_name") != gh.repo:
             continue
         prs.append({"number": p["number"], "branch": p["head"]["ref"], "head_sha": p["head"]["sha"],
+                    "author": (p.get("user") or {}).get("login"), "body": p.get("body") or "",
                     "labels": [lb["name"] for lb in p["labels"]], "comments": comments(gh, p["number"]),
                     "files": [f["filename"] for f in gh.pages(f"pulls/{p['number']}/files")]})
     runs = []
@@ -353,43 +374,79 @@ def failing_job_url(gh: GitHub, run: dict | None) -> str:
     return run["url"]
 
 
-def execute(gh: GitHub, acts: list[dict]) -> None:
-    last_dispatch = None
+def execute(gh: GitHub, acts: list[dict]) -> list[str]:
+    """Run every action; an HTTP error stops only its own action (#98 item 1). Returns the errors."""
+    errors: list[str] = []
+    state = {"last_dispatch": None}
     for a in acts:
-        op = a["op"]
-        if op == "label":
-            for name in a["remove"]:
-                try:
-                    gh.req("DELETE", f"issues/{a['issue']}/labels/{urllib.request.quote(name, safe='')}")
-                except urllib.error.HTTPError as e:
-                    if e.code != 404:
-                        raise
-            if a["add"]:
-                gh.req("POST", f"issues/{a['issue']}/labels", {"labels": a["add"]})
-        elif op == "comment":
-            body = a["body"]
-            if a.get("claim"):
-                body = body.replace("{run_url}", find_run(gh, last_dispatch))
-            gh.req("POST", f"issues/{a['issue']}/comments", {"body": body + FOOTER})
-        elif op == "dispatch":
-            gh.req("POST", f"actions/workflows/{a['workflow']}/dispatches", {"ref": a["ref"], "inputs": a["inputs"]})
-            last_dispatch = a
-        elif op == "merge":
+        try:
+            _execute_one(gh, a, state)
+        except OSError as e:  # urllib.error.HTTPError and URLError are OSErrors
+            errors.append(f"{a['op']} {a.get('pr') or a.get('issue') or a.get('number') or ''}: {_why(e)}")
+            print(f"action failed: {errors[-1]}", file=sys.stderr)
+    return errors
+
+
+def _why(e: OSError) -> str:
+    return f"HTTP {e.code}" if isinstance(e, urllib.error.HTTPError) else type(e).__name__
+
+
+def _merge_failed(gh: GitHub, a: dict, e: OSError) -> None:
+    """The loop stops on this PR (rule 4-7 skips needs/architect), so the next tick does not retry it."""
+    try:
+        gh.req("POST", f"issues/{a['pr']}/labels", {"labels": ["needs/architect"]})
+        gh.req("POST", f"issues/{a['pr']}/comments", {"body": f"needs/architect: the agent loop could not merge "
+               f"this PR at `{a['sha'][:7]}` ({_why(e)}; for example a conflict with main, or the head "
+               "moved). Merge main into the branch or decide by hand." + FOOTER})
+    except OSError as e2:
+        print(f"needs/architect for #{a['pr']} failed: {_why(e2)}", file=sys.stderr)
+
+
+def _execute_one(gh: GitHub, a: dict, state: dict) -> None:
+    op = a["op"]
+    if op == "label":
+        for name in a["remove"]:
+            try:
+                gh.req("DELETE", f"issues/{a['issue']}/labels/{urllib.request.quote(name, safe='')}")
+            except urllib.error.HTTPError as e:
+                if e.code != 404:
+                    raise
+        if a["add"]:
+            gh.req("POST", f"issues/{a['issue']}/labels", {"labels": a["add"]})
+    elif op == "comment":
+        body = a["body"]
+        if a.get("claim"):
+            body = body.replace("{run_url}", find_run(gh, state["last_dispatch"]))
+        gh.req("POST", f"issues/{a['issue']}/comments", {"body": body + FOOTER})
+    elif op == "dispatch":
+        gh.req("POST", f"actions/workflows/{a['workflow']}/dispatches", {"ref": a["ref"], "inputs": a["inputs"]})
+        state["last_dispatch"] = a
+    elif op == "ci":
+        # The marker goes first: a tick that sees the new runs missing still sees the marker.
+        gh.req("POST", f"issues/{a['pr']}/comments", {"body": ci_mark(a["sha"]) + "\n"
+               f"CI dispatched by the agent loop at `{a['sha'][:7]}`: {', '.join(a['workflows'])}." + FOOTER})
+        for wf in a["workflows"]:
+            gh.req("POST", f"actions/workflows/{wf}/dispatches", {"ref": a["ref"]})
+    elif op == "merge":
+        try:
             got = gh.req("PUT", f"pulls/{a['pr']}/merge", {"merge_method": "squash", "sha": a["sha"],
                                                          "commit_title": a["title"]})
-            gh.req("POST", f"issues/{a['issue']}/comments",
-                   {"body": f"Merged #{a['pr']} as {got['sha']} (agent loop)." + FOOTER})
-            gh.req("PATCH", f"issues/{a['issue']}", {"state": "closed", "state_reason": "completed"})
-        elif op == "architect":
-            gh.req("POST", f"issues/{a['pr']}/labels", {"labels": ["needs/architect"]})
-            gh.req("POST", f"issues/{a['pr']}/comments", {"body": "needs/architect: the agent loop stops here "
-                   f"(fix rounds used up, or a job changed nothing). First failing job: {failing_job_url(gh, a['run'])}"
-                   + FOOTER})
-        elif op == "board":
-            if a["number"]:
-                gh.req("PATCH", f"issues/{a['number']}", {"body": a["body"]})
-            else:
-                gh.req("POST", "issues", {"title": BOARD_TITLE, "body": a["body"]})
+        except OSError as e:
+            _merge_failed(gh, a, e)
+            raise
+        gh.req("POST", f"issues/{a['issue']}/comments",
+               {"body": f"Merged #{a['pr']} as {got['sha']} (agent loop)." + FOOTER})
+        gh.req("PATCH", f"issues/{a['issue']}", {"state": "closed", "state_reason": "completed"})
+    elif op == "architect":
+        gh.req("POST", f"issues/{a['pr']}/labels", {"labels": ["needs/architect"]})
+        gh.req("POST", f"issues/{a['pr']}/comments", {"body": "needs/architect: the agent loop stops here "
+               f"(fix rounds used up, or a job changed nothing). First failing job: {failing_job_url(gh, a['run'])}"
+               + FOOTER})
+    elif op == "board":
+        if a["number"]:
+            gh.req("PATCH", f"issues/{a['number']}", {"body": a["body"]})
+        else:
+            gh.req("POST", "issues", {"title": BOARD_TITLE, "body": a["body"]})
 
 
 def find_run(gh: GitHub, dispatched: dict | None) -> str:
@@ -416,8 +473,7 @@ def main() -> int:
     acts = decide(snapshot(gh), load_config(), dt.datetime.now(dt.timezone.utc))
     for a in acts:
         print(json.dumps({k: v for k, v in a.items() if k != "body"}))
-    execute(gh, acts)
-    return 0
+    return 1 if execute(gh, acts) else 0
 
 
 if __name__ == "__main__":

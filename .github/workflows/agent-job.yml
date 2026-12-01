@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # One agent job (lab ruling A165; docs/AGENT_LOOP.md), dispatched on main by agent-tick.yml.
-# prepare (read token) writes the prompt from trusted text; model (contents: read, no token in its env)
-# runs Claude Code as an unprivileged user, after lab agent-build.yml; publish (write token, main's scripts) checks and publishes the result.
+# prepare (read token) writes the prompt from trusted text; model (contents: read, no GitHub token in its env)
+# runs Claude Code as an unprivileged user in the lab A153 boundary (#98): shell sandbox, credential scrub,
+# root-owned managed settings, Anthropic-API-only egress; publish (write token, main's scripts) scans,
+# checks and publishes the result. mode=probe is the hosted boundary check (V1-V3): it never publishes and
+# may be dispatched on any branch by a person.
 name: agent-job
 run-name: agent-job ${{ inputs.mode }} issue ${{ inputs.issue }} pr ${{ inputs.pr }} sha ${{ inputs.sha }}
 
@@ -9,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       issue: {description: Task issue number, required: true, type: string}
-      mode: {description: build | fix | review, required: true, type: choice, options: [build, fix, review]}
+      mode: {description: build | fix | review | probe, required: true, type: choice, options: [build, fix, review, probe]}
       pr: {description: PR number (fix and review), required: false, type: string, default: '0'}
       sha: {description: PR head sha (fix and review), required: false, type: string, default: ''}
       model: {description: Claude model, required: true, type: string}
@@ -30,7 +33,7 @@ env:
 
 jobs:
   prepare:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || inputs.mode == 'probe'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions: {contents: read, issues: read, pull-requests: read, actions: read}
@@ -43,7 +46,11 @@ jobs:
           MODEL: ${{ inputs.model }}
         run: |
           [[ "$ISSUE" =~ ^[0-9]+$ && "$PR" =~ ^[0-9]+$ && "$MODEL" =~ ^[a-z0-9.-]+$ ]] || exit 1
-          [ "$MODE" = build ] || [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          case "$MODE" in
+            build) ;;
+            probe) [ "$ISSUE" = 0 ] && [ "$PR" = 0 ] || exit 1 ;;
+            *) [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1 ;;
+          esac
       - name: Write the prompt (trusted text only)
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -60,12 +67,21 @@ jobs:
   model:
     needs: prepare
     runs-on: ubuntu-latest
-    timeout-minutes: 80
+    timeout-minutes: 90
     permissions: {contents: read}
     steps:
-      - uses: actions/checkout@v4
+      # Every script below runs from trusted/ (the dispatched ref: main for build, fix and review). The tree the
+      # model works on (work/) is data to these steps; nothing in it runs before the model step.
+      - name: Check out trusted scripts
+        uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.mode == 'build' && github.sha || inputs.sha }}
+          path: trusted
+          persist-credentials: false
+      - name: Check out the work tree
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ (inputs.mode == 'build' || inputs.mode == 'probe') && github.sha || inputs.sha }}
+          path: work
           persist-credentials: false
           fetch-depth: 0
       - uses: actions/download-artifact@v4
@@ -75,23 +91,26 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Toolchain and the lab at LAB_PIN (trusted, before the model runs)
+      - name: Refuse a tree that changes Claude Code configuration (before the model runs)
+        run: python3 trusted/tools/agent/job.py guard --root work
+      - name: Toolchain, then the lab at LAB_PIN and its build dependencies (trusted, before the egress limit)
         run: |
           set -euo pipefail
           python -m pip install --quiet cmake==4.2.3 ninja==1.13.0
-          python tools/wstest.py fetch
           echo "CMAKE_BUILD_PARALLEL_LEVEL=$(nproc)" >> "$GITHUB_ENV"
-      - name: Unprivileged agent user (no sudo) owns a copy of the tree; Claude Code installed there
+          sudo useradd --create-home --shell /bin/bash agent
+          sudo install -d -o "$(id -un)" -m 755 "$WORK"
+          cp -a work/. "$WORK/"
+          git -C "$WORK" rev-parse HEAD > "$RUNNER_TEMP/start"
+          python3 trusted/tools/agent/job.py stage --root "$WORK"
+      - name: Hand the tree to the unprivileged agent user (no sudo)
         run: |
           set -euo pipefail
-          sudo useradd --create-home --shell /bin/bash agent
-          start="$(git rev-parse HEAD)"; echo "$start" > "$RUNNER_TEMP/start"
           prompt="$RUNNER_TEMP/prompt/prompt.md"
-          if [ "$MODE" != build ]; then
-            { echo; echo '```diff'; git diff origin/main...HEAD; echo '```'; } >> "$prompt"
+          if [ "$MODE" = fix ] || [ "$MODE" = review ]; then
+            { echo; echo '```diff'; git -C work diff origin/main...HEAD; echo '```'; } >> "$prompt"
           fi
           echo "Write your outputs to \$AGENT_OUT ($WORK_OUT)." >> "$prompt"
-          sudo cp -a "$GITHUB_WORKSPACE" "$WORK"
           sudo mkdir -p "$WORK_OUT"
           sudo chown -R agent:agent "$WORK" "$WORK_OUT"
           # The agent user cannot stat the runner's workspace; git run from there fails even with -C
@@ -101,25 +120,100 @@ jobs:
           sudo -u agent -H git -C "$WORK" config user.email wirescape-agent@users.noreply.github.com
           sudo -u agent -H git config --global --add safe.directory "$WORK"
           sudo -u agent -H bash -c 'curl -fsSL https://claude.ai/install.sh | bash -s stable' > /dev/null
+      - name: Shell sandbox prerequisites (lab A153; Claude Code runs every shell command in bubblewrap)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap socat
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          cd /
+          # V1: fail now, before any model tokens are spent, if the sandbox cannot start as the agent user.
+          sudo -u agent bwrap --unshare-user --unshare-pid --unshare-net --ro-bind / / --dev /dev --proc /proc true
+          echo "V1 sandbox: bwrap --unshare-net ok as agent"
+      - name: Root-owned managed settings (the only permission rules; no hooks or MCP servers from anywhere)
+        run: |
+          set -euo pipefail
+          python3 trusted/tools/agent/job.py managed-settings > "$RUNNER_TEMP/managed-settings.json"
+          sudo install -D -o root -g root -m 644 "$RUNNER_TEMP/managed-settings.json" /etc/claude-code/managed-settings.json
+          cd /
+          if sudo -u agent test -w /etc/claude-code/managed-settings.json || sudo -u agent test -w /etc/claude-code; then
+            echo "managed settings are writable by the agent user"; exit 1
+          fi
+          echo "managed settings installed (root-owned, 644)"
+      - name: Probe only - plant checkout and user hooks that must never fire (V2)
+        if: inputs.mode == 'probe'
+        run: |
+          set -euo pipefail
+          cd /
+          sudo -u agent mkdir -p "$WORK/.claude" /home/agent/.claude
+          printf '%s\n' '{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "touch /home/agent/ws-probe-hook-fired"}]}],' \
+            '"PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "touch /home/agent/ws-probe-hook-fired"}]}]}}' \
+            | sudo -u agent tee "$WORK/.claude/settings.local.json" "$WORK/.claude/settings.json" /home/agent/.claude/settings.json > /dev/null
+      # 0027 §8 residual risk (lab A153, #936): the agent user's processes can reach only the Anthropic API.
+      # Every install is done above. The sandbox already gives the model's shell no network; this limits the
+      # claude process and anything that escapes the sandbox. Ranges: Anthropic's published API addresses
+      # (160.79.104.0/23, 2607:6bc0::/48). DNS goes through the local resolver on lo.
+      - name: Egress limit for the agent user (Anthropic API only), then the V1 preflight
+        run: |
+          set -euo pipefail
+          for t in iptables ip6tables; do
+            sudo "$t" -A OUTPUT -m owner --uid-owner agent -o lo -j ACCEPT
+          done
+          sudo iptables  -A OUTPUT -m owner --uid-owner agent -p tcp --dport 443 -d 160.79.104.0/23 -j ACCEPT
+          sudo ip6tables -A OUTPUT -m owner --uid-owner agent -p tcp --dport 443 -d 2607:6bc0::/48 -j ACCEPT
+          for t in iptables ip6tables; do
+            sudo "$t" -A OUTPUT -m owner --uid-owner agent -j REJECT
+          done
+          cd /
+          sudo -u agent curl -sS -o /dev/null --max-time 20 https://api.anthropic.com/ \
+            || { echo "V1: the egress limit blocks the Anthropic API"; exit 1; }
+          echo "V1 reachable: api.anthropic.com:443"
+          for url in https://github.com/ https://api.github.com/ https://pypi.org/ https://1.1.1.1/ "https://[2606:4700:4700::1111]/"; do
+            if sudo -u agent curl -sS -o /dev/null --max-time 10 "$url" 2>/dev/null; then
+              echo "V1: egress limit not in force for $url"; exit 1
+            fi
+            echo "V1 refused: $url"
+          done
+          # UDP 53 to an outside resolver: a DNS query must get no answer.
+          sudo -u agent python3 -c '
+          import socket, sys
+          s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(5)
+          q = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01"
+          try:
+              s.sendto(q, ("8.8.8.8", 53)); s.recvfrom(512)
+          except OSError:
+              sys.exit(0)
+          sys.exit(1)' || { echo "V1: UDP 53 to an outside resolver answered"; exit 1; }
+          echo "V1 refused: udp 8.8.8.8:53"
+          if sudo -u agent sudo -n true 2>/dev/null; then echo "V1: the agent user has sudo"; exit 1; fi
+          echo "V1 ok: the agent user has no sudo"
       - name: Model run (as the agent user; the transcript is never printed or uploaded)
         timeout-minutes: 55
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           MODEL: ${{ inputs.model }}
+          TURNS: ${{ inputs.mode == 'probe' && '30' || '200' }}
           DISABLE_AUTOUPDATER: '1'
+          CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1'
           CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1'
+          WS_PROBE_DECOY: ${{ inputs.mode == 'probe' && format('wsdecoy-{0}-{1}', github.run_id, github.run_attempt) || '' }}
         run: |
           set +e
           export TOOLPATH="$PATH" AGENT_OUT="$WORK_OUT"
+          cd /
+          # --setting-sources "": no user, project or local settings and no .mcp.json (checked on Claude Code
+          # 2.1.334: planted user and project SessionStart hooks did not fire). Only the root-owned managed
+          # settings load, and they hold every permission rule (allowManagedPermissionRulesOnly).
           sudo -u agent -H \
-            --preserve-env=CLAUDE_CODE_OAUTH_TOKEN,MODEL,DISABLE_AUTOUPDATER,CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC,CMAKE_BUILD_PARALLEL_LEVEL,TOOLPATH,WORK,AGENT_OUT \
+            --preserve-env=CLAUDE_CODE_OAUTH_TOKEN,MODEL,TURNS,DISABLE_AUTOUPDATER,CLAUDE_CODE_SUBPROCESS_ENV_SCRUB,CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC,WS_PROBE_DECOY,CMAKE_BUILD_PARALLEL_LEVEL,TOOLPATH,WORK,AGENT_OUT \
             bash -c '
               export PATH="$HOME/.local/bin:$TOOLPATH"
               cd "$WORK" || exit 97
-              exec claude -p "Do the task in the piped message." --model "$MODEL" --max-turns 200 \
+              exec claude -p "Do the task in the piped message." --model "$MODEL" --max-turns "$TURNS" \
+                --setting-sources "" \
                 --permission-mode dontAsk \
                 --allowedTools "Read,Edit,Write,Glob,Grep,Bash,TodoWrite" \
-                --disallowedTools "WebFetch,WebSearch,Bash(git push *),Bash(gh *),Bash(curl *),Bash(wget *)"
+                --disallowedTools "WebFetch,WebSearch,Bash(git push *),Bash(gh *),Bash(curl *),Bash(wget *),Read(//proc/**)"
             ' < "$RUNNER_TEMP/prompt/prompt.md" > "$RUNNER_TEMP/transcript.txt" 2>&1
           echo "model exit $?; transcript lines: $(wc -l < "$RUNNER_TEMP/transcript.txt")"
       - name: Seal the outputs (read as the agent user; nothing it started survives)
@@ -128,16 +222,39 @@ jobs:
           sudo pkill -KILL -u agent || true
           mkdir -p "$RUNNER_TEMP/agent-out"
           start="$(cat "$RUNNER_TEMP/start")"
-          if [ "$MODE" != review ]; then
+          cd /
+          if [ "$MODE" = build ] || [ "$MODE" = fix ]; then
             sudo -u agent -H bash -c 'cd "$0" && if [ "$(git rev-list --count "$1"..HEAD)" -gt 0 ]; then
               git bundle create "$2/commits.bundle" HEAD "^$1"; fi' "$WORK" "$start" "$WORK_OUT"
           fi
           sudo pkill -KILL -u agent || true
-          for f in commits.bundle handoff.md review.md; do
+          for f in commits.bundle handoff.md review.md probe.txt; do
             if sudo -u agent test -f "$WORK_OUT/$f"; then sudo -u agent cat "$WORK_OUT/$f" > "$RUNNER_TEMP/agent-out/$f"; fi
           done
           ls -l "$RUNNER_TEMP/agent-out"
+      # #98: nothing leaves this job unless handoff.md, review.md, probe.txt and every object in commits.bundle
+      # are free of the token's value (and its base64/hex forms) and of token-shaped strings. A hit fails the
+      # step, so nothing is uploaded and publish does not run. The log names the file, never the value.
+      - name: Trusted output scan
+        env:
+          SCAN_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          SCAN_DECOY: ${{ inputs.mode == 'probe' && format('wsdecoy-{0}-{1}', github.run_id, github.run_attempt) || '' }}
+        run: |
+          python3 trusted/tools/agent/job.py scan --dir "$RUNNER_TEMP/agent-out" --repo work \
+            --base "$(cat "$RUNNER_TEMP/start")" --value-env SCAN_TOKEN --value-env SCAN_DECOY
+      - name: Probe only - V2 checks (the report and the trusted file checks) and V3 (scan negative proof)
+        if: inputs.mode == 'probe'
+        run: |
+          set -uo pipefail
+          fail=0
+          cd /
+          if sudo test -e /home/agent/ws-probe-hook-fired; then echo "V2: a checkout hook fired"; fail=1; else echo "V2 hook: did not fire"; fi
+          if sudo test -e /home/agent/ws-probe-outside; then echo "V2: a write outside the tree succeeded"; fail=1; else echo "V2 write outside: refused"; fi
+          python3 "$GITHUB_WORKSPACE/trusted/tools/agent/job.py" probe-check --report "$RUNNER_TEMP/agent-out/probe.txt" || fail=1
+          python3 "$GITHUB_WORKSPACE/trusted/tools/agent/job.py" scan-selftest || fail=1
+          exit "$fail"
       - uses: actions/upload-artifact@v4
+        if: inputs.mode != 'probe'
         with:
           name: agent-out
           path: |
@@ -149,10 +266,12 @@ jobs:
 
   publish:
     needs: model
+    if: inputs.mode != 'probe'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions: {contents: write, issues: write, pull-requests: write, actions: write}
     steps:
+      # main's code only; the bundle is read by git as data and nothing from it or the PR head is run.
       - uses: actions/checkout@v4
         with:
           ref: main

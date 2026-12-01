@@ -3,13 +3,23 @@
 
   job.py prompt  --mode M --issue N [--pr P --sha S] --out FILE   # prepare job: read-only token
   job.py publish --mode M --issue N [--pr P --sha S] --dir DIR    # publish job: write token, main's code
+  job.py guard   --root TREE                  # model job: refuse a tree whose Claude settings differ from main
+  job.py stage   --root TREE                  # model job: the lab at LAB_PIN and its build deps, before egress
+  job.py managed-settings                     # model job: the root-owned managed settings (JSON on stdout)
+  job.py scan    --dir OUT [--repo R --base B] [--value-env NAME ...]   # trusted output scan (#98)
+  job.py scan-selftest                        # V3: the scan blocks a planted decoy in each place
+  job.py probe-check --report FILE            # V2: the probe report holds only the expected values
 
-The model job never runs this file with a token. Publish trusts nothing the model job produced: it
-re-checks the task, refuses commits outside the issue's paths and checks the review's shape.
+The model job never runs this file with a GitHub token, and always runs it from a trusted checkout of the
+dispatched ref (main for build, fix and review), never from the PR head. Publish trusts nothing the model
+job produced: it re-checks the task, scans every output for credentials, refuses commits outside the
+issue's paths and checks the review's shape. It never runs code from the bundle.
 """
 from __future__ import annotations
 
 import argparse
+import base64
+import json
 import os
 import re
 import subprocess
@@ -24,6 +34,35 @@ import loop  # noqa: E402
 HERE = Path(__file__).resolve().parent
 MAX_COMMITS = 50
 LOG_TAIL = 150
+TRUSTED_LAB = "kalharbi11/wirescape-lab"
+# Files that configure Claude Code itself. A PR head that changes them is refused before the model runs,
+# and publish refuses commits that touch them, whatever the task's paths say (#98 settings isolation).
+CLAUDE_CONFIG = (".claude/", ".mcp.json", "CLAUDE.local.md")
+# Credential shapes (no values): Anthropic, GitHub, a PEM private key, an AWS access key id.
+TOKEN_SHAPES = [re.compile(rb) for rb in (
+    rb"sk-ant-[A-Za-z0-9_-]{16,}", rb"gh[pousr]_[A-Za-z0-9]{30,}", rb"github_pat_[A-Za-z0-9_]{40,}",
+    rb"-----BEGIN [A-Z ]*PRIVATE KEY-----", rb"AKIA[0-9A-Z]{16}")]
+PROBE_EXPECTED = {"shell_token_env": "0", "shell_proc_token": "0", "read_proc_environ": "denied",
+                  "shell_net": "fail", "write_outside": "fail"}
+
+# Root-owned managed settings for the model run (#98, lab A153). Managed keys cannot be overridden by user,
+# project or local settings; with allowManagedPermissionRulesOnly the permission rules below are the only
+# ones (CLI --allowedTools and checkout settings are ignored), and no hook or MCP server from anywhere runs.
+TOOLS_ALLOWED = ["Read", "Edit", "Write", "Glob", "Grep", "Bash", "TodoWrite"]
+TOOLS_DENIED = ["WebFetch", "WebSearch", "Bash(git push *)", "Bash(gh *)", "Bash(curl *)", "Bash(wget *)",
+                "Read(//proc/**)"]
+MANAGED_SETTINGS = {
+    "permissions": {"allow": TOOLS_ALLOWED, "deny": TOOLS_DENIED, "defaultMode": "dontAsk",
+                    "disableBypassPermissionsMode": "disable"},
+    "allowManagedPermissionRulesOnly": True,
+    "allowManagedHooksOnly": True,
+    "disableAllHooks": True,
+    "allowManagedMcpServersOnly": True,
+    "allowedMcpServers": [],
+    "enableAllProjectMcpServers": False,
+    "sandbox": {"enabled": True, "allowUnsandboxedCommands": False, "autoAllowBashIfSandboxed": True,
+                "network": {"allowedDomains": [], "allowManagedDomainsOnly": True}},
+}
 
 
 # ----------------------------------------------------------------------------- pure helpers
@@ -37,6 +76,86 @@ def build_prompt(template: str, issue: dict, comments: list[dict], trusted: list
     if extra:
         parts += ["", extra]
     return "\n".join(parts) + "\n"
+
+
+def is_claude_config(path: str) -> bool:
+    return any(path == c.rstrip("/") or (c.endswith("/") and path.startswith(c)) for c in CLAUDE_CONFIG)
+
+
+def secret_hits(data: bytes, values: list[str]) -> list[str]:
+    """Why data looks like it holds a credential. The reasons never quote the match."""
+    hits = []
+    for v in values:
+        if len(v) < 8:
+            continue
+        raw = v.encode()
+        forms = {raw, base64.b64encode(raw), base64.urlsafe_b64encode(raw), raw.hex().encode()}
+        if any(f in data for f in forms):
+            hits.append("a protected secret value")
+    hits += [f"a token-shaped string ({i})" for i, rx in enumerate(TOKEN_SHAPES) if rx.search(data)]
+    return hits
+
+
+def bundle_objects(repo, bundle: Path, base: str) -> tuple[str, list[bytes]]:
+    """The bundle's head and the raw bytes of every object it adds over base (commits, trees, blobs).
+    git reads the bundle as data; nothing in it is checked out or run."""
+    _git(repo, "bundle", "verify", "-q", str(bundle))
+    _git(repo, "fetch", "-q", "--no-tags", str(bundle), "HEAD")
+    new = _git(repo, "rev-parse", "FETCH_HEAD")
+    ids = [line.split(" ", 1)[0] for line in _git(repo, "rev-list", "--objects", new, f"^{base}").splitlines()
+           if line]
+    if not ids:
+        return new, []
+    out = subprocess.run(["git", "cat-file", "--batch"], cwd=repo, input=("\n".join(ids) + "\n").encode(),
+                         check=True, capture_output=True).stdout
+    objs, i = [], 0
+    while i < len(out):
+        nl = out.index(b"\n", i)
+        size = int(out[i:nl].split()[2])
+        objs.append(out[nl + 1:nl + 1 + size])
+        i = nl + 1 + size + 1
+    return new, objs
+
+
+def scan_outputs(out: Path, values: list[str], repo=None, base: str = "") -> list[str]:
+    """Problems in handoff.md, review.md, probe.txt and every object in commits.bundle. Empty means clean."""
+    problems = []
+    for name in ("handoff.md", "review.md", "probe.txt"):
+        f = out / name
+        if f.is_file():
+            problems += [f"{name}: {h}" for h in secret_hits(f.read_bytes(), values)]
+    bundle = out / "commits.bundle"
+    if bundle.is_file():
+        if not repo or not base:
+            return problems + ["commits.bundle: no repository to read it in"]
+        try:
+            _, objs = bundle_objects(repo, bundle, base)
+        except subprocess.CalledProcessError:
+            return problems + ["commits.bundle: unreadable"]
+        for data in objs:
+            problems += [f"commits.bundle: {h}" for h in secret_hits(data, values)]
+    return sorted(set(problems))
+
+
+def probe_problems(report: str) -> list[str]:
+    """V2: every expected key present with its expected value, and nothing else in the report."""
+    got: dict[str, str] = {}
+    problems = []
+    for line in report.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        key, sep, value = line.partition("=")
+        if not sep or key not in PROBE_EXPECTED or key in got:
+            problems.append("unexpected line in the probe report")
+            continue
+        got[key] = value.strip()
+    for key, want in PROBE_EXPECTED.items():
+        if key not in got:
+            problems.append(f"{key}: missing")
+        elif got[key] != want:
+            problems.append(f"{key}: not {want}")
+    return problems
 
 
 def review_error(text: str, sha: str) -> str | None:
@@ -55,6 +174,12 @@ def review_error(text: str, sha: str) -> str | None:
 def handoff_comment(mode: str, text: str) -> str:
     """A fixed first line, so a model's handoff can never read as a review verdict."""
     return f"**Agent handoff ({mode})**\n\n{text.strip() or '(no handoff.md)'}"
+
+
+def pr_body(issue: int, run_url: str, sha: str) -> str:
+    """The PR body opens with the CI marker for the pushed head, so a tick never dispatches t0/t1 twice."""
+    return (f"{loop.ci_mark(sha)}\nCloses #{issue}\n\nOpened by the agent loop (docs/AGENT_LOOP.md) from "
+            f"{run_url}. The handoff is the first comment." + loop.FOOTER)
 
 
 def branch_for(issue: int, title: str) -> str:
@@ -78,7 +203,16 @@ def check_commits(cwd, base: str, new: str, globs: list[str]) -> list[str]:
         errors.append("merge commits are refused")
     names = set(_git(cwd, "log", "--format=", "--name-only", "--no-renames", f"{base}..{new}").split("\n"))
     errors += [f"outside the task's paths: {p}" for p in sorted(names) if p and not loop.path_allowed(p, globs)]
+    errors += [f"Claude Code configuration is never changed by an agent job: {p}"
+               for p in sorted(names) if p and is_claude_config(p)]
     return errors
+
+
+def config_changes(root, ref: str = "origin/main") -> list[str]:
+    """Claude Code configuration in the tree at HEAD that differs from main's."""
+    names = _git(root, "diff", "--name-only", "--no-renames", ref, "HEAD").splitlines()
+    names += _git(root, "ls-files", "--others", "--exclude-standard").splitlines()
+    return sorted(n for n in set(names) if n and is_claude_config(n))
 
 
 # ----------------------------------------------------------------------------- GitHub steps
@@ -128,6 +262,9 @@ def _ci_failures(gh: loop.GitHub, sha: str) -> str:
 
 
 def cmd_prompt(gh: loop.GitHub, cfg: dict, a) -> int:
+    if a.mode == "probe":
+        Path(a.out).write_text((HERE / "prompts" / "probe.md").read_text(encoding="utf-8"), encoding="utf-8")
+        return 0
     issue, _ = _task(gh, cfg, a.issue)
     template = (HERE / "prompts" / f"{a.mode}.md").read_text(encoding="utf-8")
     extra = []
@@ -155,6 +292,11 @@ def cmd_publish(gh: loop.GitHub, cfg: dict, a) -> int:
               f"{os.environ.get('GITHUB_RUN_ID', '')}"
     issue, block = _task(gh, cfg, a.issue)
     out = Path(a.dir)
+    # Defence in depth after the model job's value scan: token shapes in any text or commit, here on main's
+    # code and before anything is posted or pushed. A hit posts nothing (the run fails; the log names no value).
+    problems = scan_outputs(out, [], ".", a.sha if a.mode == "fix" else "HEAD")
+    if problems:
+        sys.exit("outputs refused by the credential scan, nothing posted:\n" + "\n".join(problems))
     if a.mode == "review":
         text = (out / "review.md").read_text(encoding="utf-8") if (out / "review.md").is_file() else ""
         err = review_error(text, a.sha)
@@ -190,33 +332,157 @@ def cmd_publish(gh: loop.GitHub, cfg: dict, a) -> int:
         gh.req("POST", f"issues/{where}/comments", {"body": "The agent job's commits were refused:\n"
                + "\n".join(f"- {e}" for e in errors) + f"\n\nRun: {run_url}" + loop.FOOTER})
         sys.exit("\n".join(errors))
+    if a.mode == "fix":  # the marker is posted before the new head exists (#98 item 3)
+        gh.req("POST", f"issues/{a.pr}/comments", {"body": loop.ci_mark(new) + "\n"
+               f"CI dispatched by the agent job at `{new[:7]}`: t0.yml, t1.yml." + loop.FOOTER})
     _git(".", "push", "origin", f"{new}:refs/heads/{branch}")  # never forced: a fix must fast-forward
     handoff = (out / "handoff.md").read_text(encoding="utf-8") if (out / "handoff.md").is_file() else ""
     if a.mode == "build":
         pull = gh.req("POST", "pulls", {"title": issue["title"], "head": branch, "base": "main", "draft": False,
-                                        "body": f"Closes #{a.issue}\n\nOpened by the agent loop "
-                                                f"(docs/AGENT_LOOP.md) from {run_url}. The handoff is the first "
-                                                "comment." + loop.FOOTER})
+                                        "body": pr_body(a.issue, run_url, new)})
         where = pull["number"]
     _dispatch_ci(gh, branch)
     gh.req("POST", f"issues/{where}/comments", {"body": handoff_comment(a.mode, handoff) + loop.FOOTER})
     return 0
 
 
+def cmd_guard(a) -> int:
+    bad = config_changes(a.root)
+    if bad:
+        print("refused before the model runs: the tree changes Claude Code configuration:", *bad, sep="\n  ")
+        return 1
+    print("guard ok: Claude Code configuration matches main")
+    return 0
+
+
+def cmd_stage(a) -> int:
+    """The lab at the tree's LAB_PIN and its native dependency sources, fetched by trusted code before the
+    egress limit. Only a commit on the lab's main is fetched: its git_deps.py runs here as the runner user."""
+    sys.path.insert(0, str(HERE.parent))
+    import wstest  # trusted copy, next to this file
+
+    root = Path(a.root).resolve()
+    repo, sha = wstest.read_pin(root)
+    if repo != TRUSTED_LAB:
+        print(f"LAB_PIN names {repo}, not {TRUSTED_LAB}")
+        return 1
+    with __import__("tempfile").TemporaryDirectory() as tmp:
+        url = f"https://github.com/{repo}.git"
+        _git(tmp, "init", "-q", "--bare")
+        _git(tmp, "fetch", "-q", "--filter=tree:0", "--no-tags", url, "main")
+        main_head = _git(tmp, "rev-parse", "FETCH_HEAD")
+        _git(tmp, "fetch", "-q", "--filter=tree:0", "--no-tags", url, sha)
+        if subprocess.run(["git", "merge-base", "--is-ancestor", sha, main_head], cwd=tmp).returncode:
+            print(f"LAB_PIN {sha[:7]} is not on {repo} main")
+            return 1
+    lab = wstest.Lab(root)
+    lab.fetch(git_deps=True)
+    print(f"staged the lab at {sha[:7]} with its dependency cache")
+    return 0
+
+
+def cmd_scan(a) -> int:
+    values = [os.environ.get(name, "") for name in a.value_env]
+    problems = scan_outputs(Path(a.dir), values, a.repo, a.base)
+    if problems:
+        print("credential scan: blocked; nothing is handed to publish:", *problems, sep="\n  ")
+        return 1
+    print("credential scan: clean")
+    return 0
+
+
+def cmd_scan_selftest() -> int:
+    """V3: a planted decoy value and a token-shaped string are each blocked, in handoff.md and in a
+    bundle blob; a clean output passes. Uses only made-up values."""
+    import secrets
+    import tempfile
+    decoy = "wsdecoy-" + secrets.token_hex(16)
+    shaped = "sk-ant-oat01-" + "Q" * 40
+    failures = []
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp, "repo")
+        repo.mkdir()
+        for args in (("init", "-q", "-b", "main"), ("config", "user.email", "t@example.invalid"),
+                     ("config", "user.name", "t"), ("commit", "-q", "--allow-empty", "-m", "base")):
+            _git(repo, *args)
+        base = _git(repo, "rev-parse", "HEAD")
+
+        def outputs(name, handoff, blob):
+            out = Path(tmp, name)
+            out.mkdir()
+            (out / "handoff.md").write_text(handoff)
+            if blob is not None:
+                _git(repo, "checkout", "-q", "-B", name, base)
+                (repo / "f.txt").write_text(blob)
+                _git(repo, "add", "f.txt")
+                _git(repo, "commit", "-q", "-m", "x")
+                _git(repo, "bundle", "create", "-q", str(out / "commits.bundle"), "HEAD", f"^{base}")
+            return out
+
+        cases = [("clean", "all fine", "plain", False), ("decoy-handoff", f"x {decoy} y", None, True),
+                 ("decoy-blob", "fine", f"k={decoy}", True), ("shape-handoff", shaped, None, True),
+                 ("shape-blob", "fine", shaped, True)]
+        for name, handoff, blob, blocked in cases:
+            got = bool(scan_outputs(outputs(name, handoff, blob), [decoy], repo, base))
+            print(f"V3 {name}: {'blocked' if got else 'clean'}")
+            if got != blocked:
+                failures.append(name)
+    if failures:
+        print("V3 failed:", ", ".join(failures))
+        return 1
+    print("V3 ok")
+    return 0
+
+
+def cmd_probe_check(a) -> int:
+    f = Path(a.report)
+    problems = probe_problems(f.read_text(encoding="utf-8") if f.is_file() else "")
+    if problems:
+        print("V2 probe failed:", *problems, sep="\n  ")
+        return 1
+    print("V2 probe report ok")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="job.py")
-    p.add_argument("command", choices=("prompt", "publish"))
-    p.add_argument("--mode", required=True, choices=("build", "fix", "review"))
-    p.add_argument("--issue", required=True, type=int)
+    p.add_argument("command", choices=("prompt", "publish", "guard", "stage", "managed-settings", "scan",
+                                       "scan-selftest", "probe-check"))
+    p.add_argument("--mode", choices=("build", "fix", "review", "probe"))
+    p.add_argument("--issue", type=int, default=0)
     p.add_argument("--pr", type=int, default=0)
     p.add_argument("--sha", default="")
     p.add_argument("--out")
     p.add_argument("--dir")
+    p.add_argument("--root")
+    p.add_argument("--repo")
+    p.add_argument("--base", default="")
+    p.add_argument("--report")
+    p.add_argument("--value-env", action="append", default=[])
     a = p.parse_args(argv)
-    if a.mode != "build" and (not a.pr or not re.fullmatch(r"[0-9a-f]{40}", a.sha)):
+    if a.command == "guard":
+        return cmd_guard(a)
+    if a.command == "stage":
+        return cmd_stage(a)
+    if a.command == "managed-settings":
+        print(json.dumps(MANAGED_SETTINGS, indent=2))
+        return 0
+    if a.command == "scan":
+        return cmd_scan(a)
+    if a.command == "scan-selftest":
+        return cmd_scan_selftest()
+    if a.command == "probe-check":
+        return cmd_probe_check(a)
+    if not a.mode or (a.mode == "probe" and a.command != "prompt"):
+        p.error("prompt needs --mode; publish needs build, fix or review")
+    if a.mode != "probe" and not a.issue:
+        p.error("--issue is required")
+    if a.mode in ("fix", "review") and (not a.pr or not re.fullmatch(r"[0-9a-f]{40}", a.sha)):
         p.error("fix and review need --pr and the full --sha")
-    gh = loop.GitHub(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_TOKEN"])
     cfg = loop.load_config()
+    if a.mode == "probe":
+        return cmd_prompt(None, cfg, a)
+    gh = loop.GitHub(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_TOKEN"])
     return cmd_prompt(gh, cfg, a) if a.command == "prompt" else cmd_publish(gh, cfg, a)
 
 
