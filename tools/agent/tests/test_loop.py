@@ -120,8 +120,8 @@ class Rules(unittest.TestCase):
 
     def test_ci_missing_dispatched(self):
         acts = loop.decide(snap([issue(5, labels=("agent/in-progress",))], [pr(20, 5)]), CFG, NOW)
-        self.assertEqual(sorted((a["workflow"], a["ref"]) for a in ops(acts, "dispatch")),
-                         [("t0.yml", "agent/5-task"), ("t1.yml", "agent/5-task")])
+        self.assertEqual(ops(acts, "ci"), [{"op": "ci", "pr": 20, "sha": H, "ref": "agent/5-task",
+                                            "workflows": ["t0.yml", "t1.yml"]}])
 
     def test_review_then_merge(self):
         green = [run("t0"), run("t1")]
@@ -210,10 +210,83 @@ class Rules(unittest.TestCase):
                       acts)
         self.assertEqual([a["issue"] for a in ops(acts, "label") if "agent/blocked" in a["add"]], [5])
 
+    def test_ci_dispatched_once_per_head(self):
+        # Item 3 (#98): a trusted marker for this head means t0/t1 were already dispatched; a tick that
+        # runs before those runs are listed must not dispatch them again.
+        mark = [{"login": BOT, "body": loop.ci_mark(H) + "\nCI dispatched."}]
+        acts = loop.decide(snap([issue(5, labels=("agent/in-progress",))], [pr(20, 5, comments=mark)]), CFG, NOW)
+        self.assertFalse([a for a in ops(acts, "dispatch") if a["workflow"] in ("t0.yml", "t1.yml")])
+        self.assertFalse(ops(acts, "ci"))
+        # the marker in the PR body written by publish counts too (build mode opens the PR with it)
+        p = dict(pr(20, 5), body=loop.ci_mark(H) + "\nCloses #5", author=BOT)
+        self.assertFalse(ops(loop.decide(snap([], [p]), CFG, NOW), "ci"))
+        # a marker for an older head, by a person, or not on the first line does not count
+        for c in ({"login": BOT, "body": loop.ci_mark("b" * 40)},
+                  {"login": "kalharbi11", "body": loop.ci_mark(H)},
+                  {"login": BOT, "body": "x\n" + loop.ci_mark(H)}):
+            acts = loop.decide(snap([], [pr(20, 5, comments=[c])]), CFG, NOW)
+            self.assertEqual(ops(acts, "ci"), [{"op": "ci", "pr": 20, "sha": H, "ref": "agent/5-task",
+                                                "workflows": ["t0.yml", "t1.yml"]}], c)
+        p = dict(pr(20, 5), body=loop.ci_mark(H), author="stranger")
+        self.assertTrue(ops(loop.decide(snap([], [p]), CFG, NOW), "ci"))
+
+
     def test_board_lists(self):
         acts = loop.decide(snap([issue(5, labels=("agent/queued", "agent/blocked"))]), CFG, NOW)
         self.assertIn("#5", ops(acts, "board")[0]["body"])
 
+
+class FakeGitHub:
+    """Records requests; raises HTTPError for the (method, path-prefix) pairs in fail."""
+
+    def __init__(self, fail=()):
+        self.calls, self.fail, self.repo = [], dict(fail), "o/r"
+
+    def req(self, method, path, body=None):
+        import io
+        import urllib.error
+        self.calls.append((method, path, body))
+        for (m, prefix), code in self.fail.items():
+            if m == method and path.startswith(prefix):
+                raise urllib.error.HTTPError(path, code, "nope", {}, io.BytesIO(b""))
+        if method == "PUT":
+            return {"sha": "c" * 40}
+        return {"workflow_runs": [], "jobs": []}
+
+
+class Execute(unittest.TestCase):
+    def test_merge_error_does_not_stop_the_tick(self):
+        # Item 1 (#98): a failed merge is caught for that action, the PR goes to needs/architect and the
+        # later actions (another merge, the board) still run.
+        acts = [{"op": "merge", "pr": 20, "sha": H, "issue": 5, "title": "T5 (#20)"},
+                {"op": "merge", "pr": 21, "sha": H, "issue": 6, "title": "T6 (#21)"},
+                {"op": "board", "number": 1, "body": "b"}]
+        gh = FakeGitHub(fail={("PUT", "pulls/20/merge"): 405})
+        errors = loop.execute(gh, acts)
+        self.assertEqual(len(errors), 1)
+        self.assertIn(("POST", "issues/20/labels", {"labels": ["needs/architect"]}), gh.calls)
+        self.assertTrue(any(m == "POST" and p == "issues/20/comments" and "405" in b["body"]
+                            for m, p, b in gh.calls))
+        self.assertIn(("PUT", "pulls/21/merge"), [(m, p) for m, p, _ in gh.calls])
+        self.assertIn(("PATCH", "issues/1"), [(m, p) for m, p, _ in gh.calls])
+        self.assertFalse(any(p == "issues/5" for _, p, _ in gh.calls))  # the issue is not closed
+
+    def test_any_action_error_is_isolated(self):
+        acts = [{"op": "label", "issue": 5, "add": ["agent/ready"], "remove": []},
+                {"op": "board", "number": 1, "body": "b"}]
+        gh = FakeGitHub(fail={("POST", "issues/5/labels"): 500})
+        self.assertEqual(len(loop.execute(gh, acts)), 1)
+        self.assertIn(("PATCH", "issues/1"), [(m, p) for m, p, _ in gh.calls])
+
+    def test_ci_marker_posted_before_dispatch(self):
+        gh = FakeGitHub()
+        loop.execute(gh, [{"op": "ci", "pr": 20, "sha": H, "ref": "agent/5-task",
+                           "workflows": ["t0.yml", "t1.yml"]}])
+        kinds = [(m, p) for m, p, _ in gh.calls]
+        self.assertEqual(kinds, [("POST", "issues/20/comments"),
+                                 ("POST", "actions/workflows/t0.yml/dispatches"),
+                                 ("POST", "actions/workflows/t1.yml/dispatches")])
+        self.assertTrue(gh.calls[0][2]["body"].startswith(loop.ci_mark(H)))
 
 if __name__ == "__main__":
     unittest.main()
