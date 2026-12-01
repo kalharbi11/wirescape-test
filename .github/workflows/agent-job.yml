@@ -94,6 +94,9 @@ jobs:
           sudo cp -a "$GITHUB_WORKSPACE" "$WORK"
           sudo mkdir -p "$WORK_OUT"
           sudo chown -R agent:agent "$WORK" "$WORK_OUT"
+          # The agent user cannot stat the runner's workspace; git run from there fails even with -C
+          # ("failed to stat ... Permission denied", lab #1009). Run its commands from /.
+          cd /
           sudo -u agent -H git -C "$WORK" config user.name wirescape-agent
           sudo -u agent -H git -C "$WORK" config user.email wirescape-agent@users.noreply.github.com
           sudo -u agent -H git config --global --add safe.directory "$WORK"
