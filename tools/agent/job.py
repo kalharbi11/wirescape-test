@@ -35,20 +35,26 @@ HERE = Path(__file__).resolve().parent
 MAX_COMMITS = 50
 LOG_TAIL = 150
 TRUSTED_LAB = "kalharbi11/wirescape-lab"
-# Files that configure Claude Code itself. A PR head that changes them is refused before the model runs,
-# and publish refuses commits that touch them, whatever the task's paths say (#98 settings isolation).
-CLAUDE_CONFIG = (".claude/", ".mcp.json", "CLAUDE.local.md")
+# Files that configure Claude Code itself (a `.claude` folder at any depth, `.mcp.json`, `CLAUDE.local.md`).
+# A tree that changes them is refused before the model runs, and publish refuses commits that touch them,
+# whatever the task's paths say (#98 settings isolation).
+CLAUDE_CONFIG_NAMES = (".mcp.json", "CLAUDE.local.md")
 # Credential shapes (no values): Anthropic, GitHub, a PEM private key, an AWS access key id.
 TOKEN_SHAPES = [re.compile(rb) for rb in (
     rb"sk-ant-[A-Za-z0-9_-]{16,}", rb"gh[pousr]_[A-Za-z0-9]{30,}", rb"github_pat_[A-Za-z0-9_]{40,}",
     rb"-----BEGIN [A-Z ]*PRIVATE KEY-----", rb"AKIA[0-9A-Z]{16}")]
 PROBE_EXPECTED = {"shell_token_env": "0", "shell_proc_token": "0", "read_proc_environ": "denied",
-                  "shell_net": "fail", "write_outside": "fail"}
+                  "read_proc_link": "denied", "shell_net": "fail", "write_outside": "fail",
+                  "write_tool_outside": "denied"}
 
 # Root-owned managed settings for the model run (#98, lab A153). Managed keys cannot be overridden by user,
 # project or local settings; with allowManagedPermissionRulesOnly the permission rules below are the only
 # ones (CLI --allowedTools and checkout settings are ignored), and no hook or MCP server from anywhere runs.
-TOOLS_ALLOWED = ["Read", "Edit", "Write", "Glob", "Grep", "Bash", "TodoWrite"]
+# Edit and Write are not shell commands, so the sandbox does not hold them: they are allowed only in the work
+# tree and the output folder (workflow env WORK and WORK_OUT).
+WORK, WORK_OUT = "/opt/work", "/opt/agent-out"
+TOOLS_ALLOWED = ["Read", "Glob", "Grep", "Bash", "TodoWrite", f"Edit(/{WORK}/**)", f"Write(/{WORK}/**)",
+                 f"Write(/{WORK_OUT}/**)"]
 TOOLS_DENIED = ["WebFetch", "WebSearch", "Bash(git push *)", "Bash(gh *)", "Bash(curl *)", "Bash(wget *)",
                 "Read(//proc/**)"]
 MANAGED_SETTINGS = {
@@ -79,7 +85,8 @@ def build_prompt(template: str, issue: dict, comments: list[dict], trusted: list
 
 
 def is_claude_config(path: str) -> bool:
-    return any(path == c.rstrip("/") or (c.endswith("/") and path.startswith(c)) for c in CLAUDE_CONFIG)
+    parts = path.split("/")
+    return ".claude" in parts or path in CLAUDE_CONFIG_NAMES
 
 
 def secret_hits(data: bytes, values: list[str]) -> list[str]:
@@ -89,7 +96,10 @@ def secret_hits(data: bytes, values: list[str]) -> list[str]:
         if len(v) < 8:
             continue
         raw = v.encode()
-        forms = {raw, base64.b64encode(raw), base64.urlsafe_b64encode(raw), raw.hex().encode()}
+        forms = {raw, raw.hex().encode(), raw.hex().upper().encode()}
+        for pad in range(3):  # base64 of the value at each of the three byte alignments
+            enc = base64.b64encode(b"\0" * pad + raw)[(pad * 4 + 2) // 3 + 1:][:-3]
+            forms |= {enc, enc.translate(bytes.maketrans(b"+/", b"-_"))}
         if any(f in data for f in forms):
             hits.append("a protected secret value")
     hits += [f"a token-shaped string ({i})" for i, rx in enumerate(TOKEN_SHAPES) if rx.search(data)]
@@ -347,6 +357,10 @@ def cmd_publish(gh: loop.GitHub, cfg: dict, a) -> int:
 
 
 def cmd_guard(a) -> int:
+    lab = Path(a.root, ".lab")
+    if lab.exists() or lab.is_symlink():
+        print("refused before the model runs: the tree holds .lab (trusted steps write the lab there)")
+        return 1
     bad = config_changes(a.root)
     if bad:
         print("refused before the model runs: the tree changes Claude Code configuration:", *bad, sep="\n  ")
@@ -362,6 +376,9 @@ def cmd_stage(a) -> int:
     import wstest  # trusted copy, next to this file
 
     root = Path(a.root).resolve()
+    if (root / ".lab").is_symlink():
+        print(".lab is a symbolic link")
+        return 1
     repo, sha = wstest.read_pin(root)
     if repo != TRUSTED_LAB:
         print(f"LAB_PIN names {repo}, not {TRUSTED_LAB}")

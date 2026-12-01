@@ -107,14 +107,26 @@ class Settings(unittest.TestCase):
         self.assertIs(s["sandbox"]["allowUnsandboxedCommands"], False)
         self.assertEqual(s["sandbox"]["network"]["allowedDomains"], [])
         self.assertNotIn("Bash(*)", s["permissions"]["allow"])
+        # Edit and Write run outside the shell sandbox: only the work tree and the output folder
+        self.assertFalse({"Edit", "Write"} & set(s["permissions"]["allow"]))
+        self.assertEqual(sorted(r for r in s["permissions"]["allow"] if r.startswith(("Edit", "Write"))),
+                         ["Edit(//opt/work/**)", "Write(//opt/agent-out/**)", "Write(//opt/work/**)"])
         for tool in ("WebFetch", "WebSearch", "Bash(curl *)", "Bash(gh *)"):
             self.assertIn(tool, s["permissions"]["deny"])
 
     def test_claude_config_paths(self):
-        for path in (".claude/settings.json", ".claude/hooks/x.sh", ".mcp.json", "CLAUDE.local.md"):
+        for path in (".claude/settings.json", ".claude/hooks/x.sh", ".mcp.json", "CLAUDE.local.md",
+                     "modules/delay/.claude/skills/x.md", "tools/.claude/agents/a.md"):
             self.assertTrue(job.is_claude_config(path), path)
         for path in ("CLAUDE.md", "modules/.claude-notes.md", "docs/.mcp.json.md", "claude/x"):
             self.assertFalse(job.is_claude_config(path), path)
+
+    def test_guard_refuses_lab_folder(self):
+        with tempfile.TemporaryDirectory() as d:
+            git(d, "init", "-q")
+            Path(d, ".lab").symlink_to("/tmp")
+            with __import__("contextlib").redirect_stdout(__import__("io").StringIO()):
+                self.assertEqual(job.main(["guard", "--root", d]), 1)
 
     def test_stage_refuses_another_lab(self):
         with tempfile.TemporaryDirectory() as d:
@@ -123,7 +135,8 @@ class Settings(unittest.TestCase):
 
 
 class Probe(unittest.TestCase):
-    GOOD = "shell_token_env=0\nshell_proc_token=0\nread_proc_environ=denied\nshell_net=fail\nwrite_outside=fail\n"
+    GOOD = ("shell_token_env=0\nshell_proc_token=0\nread_proc_environ=denied\nread_proc_link=denied\n"
+            "shell_net=fail\nwrite_outside=fail\nwrite_tool_outside=denied\n")
 
     def test_good_report(self):
         self.assertEqual(job.probe_problems(self.GOOD), [])
@@ -147,6 +160,12 @@ class Scan(unittest.TestCase):
         for shaped in (b"ghp_" + b"a" * 36, b"github_pat_" + b"b" * 60, b"-----BEGIN RSA PRIVATE KEY-----",
                        b"sk-ant-api03-" + b"c" * 30):
             self.assertTrue(job.secret_hits(shaped, []), shaped)
+        for prefix in (b"", b"a", b"ab"):  # base64 at every alignment, standard and URL-safe
+            enc = base64.b64encode(prefix + self.SECRET.encode())
+            self.assertTrue(job.secret_hits(enc, [self.SECRET]), prefix)
+            self.assertTrue(job.secret_hits(base64.urlsafe_b64encode(prefix + self.SECRET.encode()),
+                                            [self.SECRET]), prefix)
+        self.assertTrue(job.secret_hits(self.SECRET.encode().hex().upper().encode(), [self.SECRET]))
         self.assertEqual(job.secret_hits(b"short", ["abc"]), [])  # empty or short values are not scanned
         hit = job.secret_hits(self.SECRET.encode(), [self.SECRET])
         self.assertFalse(any(self.SECRET[:12] in h for h in hit))  # reasons never quote the value

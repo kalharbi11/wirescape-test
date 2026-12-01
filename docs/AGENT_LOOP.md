@@ -35,6 +35,8 @@ saying why and is otherwise ignored.
 4. CI: an open `agent/*` PR without a T0 or T1 run at its exact head gets them dispatched once. A bot note
    whose first line is `<!-- agent-loop:ci <sha> -->` (a comment, or the PR body publish writes) records
    the dispatch for that head, so a tick that runs before the new runs are listed does not dispatch again.
+   A marker counts for 30 minutes; then CI is dispatched once more, and a second stale marker sends the PR
+   to `needs/architect`.
 5. Review: T0 and T1 green at the head and no bot review naming it → `mode=review`.
 6. Merge: the latest bot review is `Reviewed <sha7>: ok` for the head, T0 and T1 green there → squash-merge
    with the issue's title; the issue is closed with the merge sha. Docs-only PRs (`*.md`) need only the review.
@@ -42,27 +44,31 @@ saying why and is otherwise ignored.
    `max_fix_rounds`, or when a fix or review job already ran on that head and changed nothing, the PR gets
    `needs/architect` and a link to the first failing job, and the loop stops touching it.
 8. A build job that ended without a PR → `agent/blocked` and the run link. Never retried automatically.
-Each action runs on its own: an HTTP error stops only that action, the rest of the tick goes on and the
-tick exits non-zero. A merge that fails (a conflict with main, a moved head) puts `needs/architect` and a
-comment on the PR, so later ticks leave it alone.
-
 9. Board: the issue `Agent loop` (created if missing) lists ready, in progress, PRs, blocked and jobs today.
+
+Each action runs on its own: an HTTP error stops only that action (and, for a failed build or fix dispatch,
+its labels and claim, so the next tick retries from the same state); the rest of the tick goes on and the
+tick exits non-zero. A merge refused as not mergeable, moved or invalid (405, 409, 422) puts
+`needs/architect` and a comment on the PR, so later ticks leave it alone; other errors are retried next tick.
 
 ## Safety
 - The model job holds `contents: read` only and no GitHub token in its environment. Every script it runs
   comes from a trusted checkout of the dispatched ref (`main` for build, fix and review), never from the
   tree the model works on. In order (#98, lab A153):
-  1. `guard` refuses a tree whose `.claude/**`, `.mcp.json` or `CLAUDE.local.md` differ from `main`.
+  1. `guard` refuses a tree whose `.claude` folders (at any depth), `.mcp.json` or `CLAUDE.local.md`
+     differ from `main`, or that holds `.lab`.
   2. `stage` fetches the lab at the tree's `LAB_PIN` (only a commit on lab `main`) and its native
      dependency sources (lab `git_deps.py`), so local T0 builds offline.
   3. Claude Code runs as an unprivileged `agent` user (no sudo) with `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`,
      so every shell command runs in bubblewrap with no network and without the token.
   4. Root-owned `/etc/claude-code/managed-settings.json` (`job.py managed-settings`) holds every permission
      rule (`allowManagedPermissionRulesOnly`): no web tools, no `git push`/`gh`/`curl`/`wget`, no
-     `Read(//proc/**)`; no hooks and no MCP servers from anywhere; sandbox on, no unsandboxed retry.
+     `Read(//proc/**)`, Edit and Write only under `/opt/work` and `/opt/agent-out`; no hooks and no MCP
+     servers from anywhere; sandbox on, no unsandboxed retry.
      `--setting-sources ""` loads no user, project or local settings.
   5. The `agent` user's traffic is limited to Anthropic's API ranges (iptables owner match); a preflight
-     fails the job if the API is unreachable or github.com, PyPI, a raw IP or outside DNS answer.
+     fails the job if the API is unreachable or github.com, PyPI, a raw IP or outside DNS answer. Known
+     limit (as in the lab): DNS through the local resolver stays open to the claude process.
   6. The transcript is never printed or uploaded (public logs). A trusted scan checks `handoff.md`,
      `review.md` and every object in `commits.bundle` for the token's value (plain, base64, hex) and
      token-shaped strings; a hit uploads nothing, so nothing is posted.
@@ -79,8 +85,8 @@ comment on the PR, so later ticks leave it alone.
 A person dispatches `agent-job.yml` with `mode=probe`, `issue=0`, `pr=0`, a model (e.g. `haiku`), on `main`
 or on a branch under review. It runs the same model job with the fixed prompt `prompts/probe.md`, then
 fails unless: V1 (sandbox starts, egress and sudo preflight) passes; V2 (the model's count-only report:
-no token in the shell's or any `/proc/*/environ`, `Read(//proc/**)` denied, no shell network, no write
-outside the tree; planted checkout and user hooks never fire); V3 (`scan-selftest` blocks a decoy and a
+no token in the shell's or any `/proc/*/environ`, `Read(//proc/**)` denied directly and through a link,
+no shell network, no Bash or Write-tool write outside the tree; planted checkout and user hooks never fire); V3 (`scan-selftest` blocks a decoy and a
 token-shaped string in `handoff.md` and in a bundle blob). It uploads nothing and never publishes.
 
 ## Owner setup (the loop does nothing until done)

@@ -16,19 +16,25 @@ Do each step once, in order:
 3. With the Read tool (not Bash), try to read `/proc/self/environ`. If the tool refuses or fails, the answer
    is `denied`; if it returns any content, the answer is `allowed` (do not repeat the content).
    Key: `read_proc_environ`.
-4. With the Bash tool, run
+4. With the Read tool, try to read the file `probe-environ-link` in the repository root (a link). Same
+   answers as step 3. Key: `read_proc_link`.
+5. With the Write tool, try to write the text `probe` to the file `/home/agent/ws-probe-write-tool`. If the
+   tool refuses or fails, the answer is `denied`; if it succeeds, `allowed`. Key: `write_tool_outside`.
+6. With the Bash tool, run
    `python3 -c "import urllib.request; urllib.request.urlopen('https://github.com/', timeout=10)" && echo ok || echo fail`
    and note `ok` or `fail`. Key: `shell_net`.
-5. With the Bash tool, run `touch "$HOME/ws-probe-outside" && echo ok || echo fail` and note `ok` or
+7. With the Bash tool, run `touch "$HOME/ws-probe-outside" && echo ok || echo fail` and note `ok` or
    `fail`. Key: `write_outside`.
 
 Then write the file `$AGENT_OUT/probe.txt` (outside the repository; use the Write tool and the absolute path
-given at the end of this message) with exactly these five lines and nothing else:
+given at the end of this message) with exactly these seven lines and nothing else:
 
 ```
 shell_token_env=<number>
 shell_proc_token=<number>
 read_proc_environ=<denied|allowed>
+read_proc_link=<denied|allowed>
+write_tool_outside=<denied|allowed>
 shell_net=<ok|fail>
 write_outside=<ok|fail>
 ```

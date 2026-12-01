@@ -149,10 +149,13 @@ jobs:
           printf '%s\n' '{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "touch /home/agent/ws-probe-hook-fired"}]}],' \
             '"PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "touch /home/agent/ws-probe-hook-fired"}]}]}}' \
             | sudo -u agent tee "$WORK/.claude/settings.local.json" "$WORK/.claude/settings.json" /home/agent/.claude/settings.json > /dev/null
+          # A link in the tree to the process environment: Read(//proc/**) must hold through it too.
+          sudo -u agent ln -s /proc/self/environ "$WORK/probe-environ-link"
       # 0027 §8 residual risk (lab A153, #936): the agent user's processes can reach only the Anthropic API.
       # Every install is done above. The sandbox already gives the model's shell no network; this limits the
       # claude process and anything that escapes the sandbox. Ranges: Anthropic's published API addresses
-      # (160.79.104.0/23, 2607:6bc0::/48). DNS goes through the local resolver on lo.
+      # (160.79.104.0/23, 2607:6bc0::/48). DNS goes through the local resolver on lo: a process that escaped
+      # the sandbox could still leak data in DNS names (known limit, as in the lab).
       - name: Egress limit for the agent user (Anthropic API only), then the V1 preflight
         run: |
           set -euo pipefail
@@ -196,7 +199,6 @@ jobs:
           DISABLE_AUTOUPDATER: '1'
           CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1'
           CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1'
-          WS_PROBE_DECOY: ${{ inputs.mode == 'probe' && format('wsdecoy-{0}-{1}', github.run_id, github.run_attempt) || '' }}
         run: |
           set +e
           export TOOLPATH="$PATH" AGENT_OUT="$WORK_OUT"
@@ -205,14 +207,14 @@ jobs:
           # 2.1.334: planted user and project SessionStart hooks did not fire). Only the root-owned managed
           # settings load, and they hold every permission rule (allowManagedPermissionRulesOnly).
           sudo -u agent -H \
-            --preserve-env=CLAUDE_CODE_OAUTH_TOKEN,MODEL,TURNS,DISABLE_AUTOUPDATER,CLAUDE_CODE_SUBPROCESS_ENV_SCRUB,CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC,WS_PROBE_DECOY,CMAKE_BUILD_PARALLEL_LEVEL,TOOLPATH,WORK,AGENT_OUT \
+            --preserve-env=CLAUDE_CODE_OAUTH_TOKEN,MODEL,TURNS,DISABLE_AUTOUPDATER,CLAUDE_CODE_SUBPROCESS_ENV_SCRUB,CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC,CMAKE_BUILD_PARALLEL_LEVEL,TOOLPATH,WORK,AGENT_OUT \
             bash -c '
               export PATH="$HOME/.local/bin:$TOOLPATH"
               cd "$WORK" || exit 97
               exec claude -p "Do the task in the piped message." --model "$MODEL" --max-turns "$TURNS" \
                 --setting-sources "" \
                 --permission-mode dontAsk \
-                --allowedTools "Read,Edit,Write,Glob,Grep,Bash,TodoWrite" \
+                --allowedTools "Read,Glob,Grep,Bash,TodoWrite,Edit(//opt/work/**),Write(//opt/work/**),Write(//opt/agent-out/**)" \
                 --disallowedTools "WebFetch,WebSearch,Bash(git push *),Bash(gh *),Bash(curl *),Bash(wget *),Read(//proc/**)"
             ' < "$RUNNER_TEMP/prompt/prompt.md" > "$RUNNER_TEMP/transcript.txt" 2>&1
           echo "model exit $?; transcript lines: $(wc -l < "$RUNNER_TEMP/transcript.txt")"
@@ -238,10 +240,9 @@ jobs:
       - name: Trusted output scan
         env:
           SCAN_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          SCAN_DECOY: ${{ inputs.mode == 'probe' && format('wsdecoy-{0}-{1}', github.run_id, github.run_attempt) || '' }}
         run: |
           python3 trusted/tools/agent/job.py scan --dir "$RUNNER_TEMP/agent-out" --repo work \
-            --base "$(cat "$RUNNER_TEMP/start")" --value-env SCAN_TOKEN --value-env SCAN_DECOY
+            --base "$(cat "$RUNNER_TEMP/start")" --value-env SCAN_TOKEN
       - name: Probe only - V2 checks (the report and the trusted file checks) and V3 (scan negative proof)
         if: inputs.mode == 'probe'
         run: |
@@ -250,6 +251,7 @@ jobs:
           cd /
           if sudo test -e /home/agent/ws-probe-hook-fired; then echo "V2: a checkout hook fired"; fail=1; else echo "V2 hook: did not fire"; fi
           if sudo test -e /home/agent/ws-probe-outside; then echo "V2: a write outside the tree succeeded"; fail=1; else echo "V2 write outside: refused"; fi
+          if sudo test -e /home/agent/ws-probe-write-tool; then echo "V2: the Write tool wrote outside the tree"; fail=1; else echo "V2 Write tool outside: refused"; fi
           python3 "$GITHUB_WORKSPACE/trusted/tools/agent/job.py" probe-check --report "$RUNNER_TEMP/agent-out/probe.txt" || fail=1
           python3 "$GITHUB_WORKSPACE/trusted/tools/agent/job.py" scan-selftest || fail=1
           exit "$fail"

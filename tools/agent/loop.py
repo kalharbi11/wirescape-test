@@ -28,6 +28,7 @@ RUN_TITLE = re.compile(r"agent-job (build|fix|review) issue (\d+) pr (\d+) sha (
 BRANCH_RE = re.compile(r"agent/(\d+)-")
 JOB_WF = "agent-job.yml"
 CI_MARK = re.compile(r"<!-- agent-loop:ci ([0-9a-f]{40}) -->\s*$")
+CI_MARK_TTL = dt.timedelta(minutes=30)
 
 
 def ci_mark(sha: str) -> str:
@@ -35,17 +36,18 @@ def ci_mark(sha: str) -> str:
     return f"<!-- agent-loop:ci {sha} -->"
 
 
-def ci_marked(p: dict, bots: set[str]) -> bool:
-    """True when a bot comment, or the bot-written PR body, starts with the marker for this head."""
-    texts = [c["body"] for c in p["comments"] if c["login"] in bots]
+def ci_marks(p: dict, bots: set[str]) -> list[str]:
+    """Times of the bot comments, or the bot-written PR body, whose first line marks this head's dispatch."""
+    texts = [(c["body"], c.get("created_at", "")) for c in p["comments"] if c["login"] in bots]
     if p.get("author") in bots:
-        texts.append(p.get("body") or "")
-    for text in texts:
+        texts.append((p.get("body") or "", p.get("created_at", "")))
+    out = []
+    for text, when in texts:
         first = text.splitlines()[0] if text else ""
         m = CI_MARK.match(first)
         if m and m[1] == p["head_sha"]:
-            return True
-    return False
+            out.append(when)
+    return out
 
 
 # ----------------------------------------------------------------------------- task block, globs
@@ -142,8 +144,10 @@ def decide(snap: dict, cfg: dict, now: dt.datetime) -> list[dict]:
     board = snap.get("board")
     paused = bool(cfg.get("paused")) or bool(board and "agent/paused" in board["labels"])
 
-    def label(n, add=(), remove=()):
-        acts.append({"op": "label", "issue": n, "add": list(add), "remove": list(remove)})
+    def label(n, add=(), remove=(), after=False):
+        """after: only if the dispatch just before it went through (execute skips it otherwise)."""
+        acts.append({"op": "label", "issue": n, "add": list(add), "remove": list(remove)}
+                    | ({"after_dispatch": True} if after else {}))
         if n in labels:
             labels[n] = (labels[n] | set(add)) - set(remove)
 
@@ -204,8 +208,8 @@ def decide(snap: dict, cfg: dict, now: dt.datetime) -> list[dict]:
             if globs_overlap(paths, serial) and any(globs_overlap(o, serial) for o in busy):
                 continue
             dispatch(n, "build", tier=blocks[n]["tier"])
-            label(n, add=["agent/in-progress"], remove=["agent/ready"])
-            acts.append({"op": "comment", "issue": n, "claim": True,
+            label(n, add=["agent/in-progress"], remove=["agent/ready"], after=True)
+            acts.append({"op": "comment", "issue": n, "claim": True, "after_dispatch": True,
                          "body": f"Claimed: agent-loop; {today.isoformat()}; run {{run_url}}"})
             busy.append(paths)
             started += 1
@@ -221,7 +225,15 @@ def decide(snap: dict, cfg: dict, now: dt.datetime) -> list[dict]:
             if not docs_only:
                 missing = [f"{wf}.yml" for wf, (state, _) in ci.items() if state == "missing"]
                 # Dispatched runs can take a while to be listed: a marker records the dispatch per head.
-                if missing and not ci_marked(p, bots):
+                marks = ci_marks(p, bots) if missing else []
+                fresh = [w for w in marks if not w or now - _time(w) < CI_MARK_TTL]
+                if missing and fresh:
+                    continue  # dispatched recently: wait for the runs to be listed
+                if missing and len(marks) >= 2:
+                    acts.append({"op": "architect", "pr": n, "run": None,
+                                 "why": "t0/t1 were dispatched twice for this head and never started"})
+                    continue
+                if missing:
                     acts.append({"op": "ci", "pr": n, "sha": head, "ref": p["branch"], "workflows": missing})
             green = docs_only or all(s == "green" for s, _ in ci.values())
             red = [r for s, r in ci.values() if s == "red"] if not docs_only else []
@@ -245,7 +257,8 @@ def decide(snap: dict, cfg: dict, now: dt.datetime) -> list[dict]:
                     acts.append({"op": "architect", "pr": n, "run": why})
                 elif budget:
                     dispatch(issue_n, "fix", n, head, tier_of(issue_n))
-                    label(n, add=[f"fix-round/{rounds + 1}"], remove=[f"fix-round/{rounds}"] if rounds else [])
+                    label(n, add=[f"fix-round/{rounds + 1}"], remove=[f"fix-round/{rounds}"] if rounds else [],
+                          after=True)
             elif green and not ok:
                 if done("review"):
                     acts.append({"op": "architect", "pr": n, "run": done("review")[-1]})
@@ -317,7 +330,8 @@ class GitHub:
 
 
 def comments(gh: GitHub, n: int) -> list[dict]:
-    return [{"login": c["user"]["login"], "body": c["body"] or ""} for c in gh.pages(f"issues/{n}/comments")]
+    return [{"login": c["user"]["login"], "body": c["body"] or "", "created_at": c.get("created_at", "")}
+            for c in gh.pages(f"issues/{n}/comments")]
 
 
 def queued_by(gh: GitHub, n: int) -> str | None:
@@ -351,6 +365,7 @@ def snapshot(gh: GitHub) -> dict:
             continue
         prs.append({"number": p["number"], "branch": p["head"]["ref"], "head_sha": p["head"]["sha"],
                     "author": (p.get("user") or {}).get("login"), "body": p.get("body") or "",
+                    "created_at": p.get("created_at", ""),
                     "labels": [lb["name"] for lb in p["labels"]], "comments": comments(gh, p["number"]),
                     "files": [f["filename"] for f in gh.pages(f"pulls/{p['number']}/files")]})
     runs = []
@@ -378,11 +393,17 @@ def execute(gh: GitHub, acts: list[dict]) -> list[str]:
     """Run every action; an HTTP error stops only its own action (#98 item 1). Returns the errors."""
     errors: list[str] = []
     state = {"last_dispatch": None}
+    state["dispatch_ok"] = True
     for a in acts:
+        if a.get("after_dispatch") and not state["dispatch_ok"]:
+            continue  # its dispatch failed: no in-progress label, claim or fix round; the next tick retries
         try:
             _execute_one(gh, a, state)
         except OSError as e:  # urllib.error.HTTPError and URLError are OSErrors
-            errors.append(f"{a['op']} {a.get('pr') or a.get('issue') or a.get('number') or ''}: {_why(e)}")
+            if a["op"] == "dispatch":
+                state["dispatch_ok"] = False
+            what = a.get("pr") or a.get("issue") or a.get("number") or (a.get("inputs") or {}).get("issue", "")
+            errors.append(f"{a['op']} #{what}: {_why(e)}")
             print(f"action failed: {errors[-1]}", file=sys.stderr)
     return errors
 
@@ -419,6 +440,7 @@ def _execute_one(gh: GitHub, a: dict, state: dict) -> None:
             body = body.replace("{run_url}", find_run(gh, state["last_dispatch"]))
         gh.req("POST", f"issues/{a['issue']}/comments", {"body": body + FOOTER})
     elif op == "dispatch":
+        state["dispatch_ok"] = True
         gh.req("POST", f"actions/workflows/{a['workflow']}/dispatches", {"ref": a["ref"], "inputs": a["inputs"]})
         state["last_dispatch"] = a
     elif op == "ci":
@@ -432,16 +454,19 @@ def _execute_one(gh: GitHub, a: dict, state: dict) -> None:
             got = gh.req("PUT", f"pulls/{a['pr']}/merge", {"merge_method": "squash", "sha": a["sha"],
                                                          "commit_title": a["title"]})
         except OSError as e:
-            _merge_failed(gh, a, e)
+            # Not mergeable (405), head moved (409) or refused (422): stop here. Anything else may be transient
+            # (or the merge may have gone through): the next tick sees the real state.
+            if isinstance(e, urllib.error.HTTPError) and e.code in (405, 409, 422):
+                _merge_failed(gh, a, e)
             raise
         gh.req("POST", f"issues/{a['issue']}/comments",
                {"body": f"Merged #{a['pr']} as {got['sha']} (agent loop)." + FOOTER})
         gh.req("PATCH", f"issues/{a['issue']}", {"state": "closed", "state_reason": "completed"})
     elif op == "architect":
         gh.req("POST", f"issues/{a['pr']}/labels", {"labels": ["needs/architect"]})
-        gh.req("POST", f"issues/{a['pr']}/comments", {"body": "needs/architect: the agent loop stops here "
-               f"(fix rounds used up, or a job changed nothing). First failing job: {failing_job_url(gh, a['run'])}"
-               + FOOTER})
+        why = a.get("why") or "fix rounds used up, or a job changed nothing"
+        gh.req("POST", f"issues/{a['pr']}/comments", {"body": f"needs/architect: the agent loop stops here "
+               f"({why}). First failing job: {failing_job_url(gh, a['run'])}" + FOOTER})
     elif op == "board":
         if a["number"]:
             gh.req("PATCH", f"issues/{a['number']}", {"body": a["body"]})
