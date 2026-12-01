@@ -146,7 +146,8 @@ class Rules(unittest.TestCase):
         red = [run("t0", conclusion="failure"), run("t1")]
         acts = loop.decide(snap([], [pr(20, 5)], red), CFG, NOW)
         self.assertEqual(ops(acts, "dispatch")[0]["inputs"]["mode"], "fix")
-        self.assertIn({"op": "label", "issue": 20, "add": ["fix-round/1"], "remove": []}, acts)
+        self.assertIn({"op": "label", "issue": 20, "add": ["fix-round/1"], "remove": [], "after_dispatch": True},
+                      acts)
         acts = loop.decide(snap([], [pr(20, 5, labels=["fix-round/2"])], red), CFG, NOW)
         self.assertFalse(ops(acts, "dispatch"))
         self.assertEqual(ops(acts, "architect")[0]["run"]["workflow"], "t0")
@@ -213,12 +214,12 @@ class Rules(unittest.TestCase):
     def test_ci_dispatched_once_per_head(self):
         # Item 3 (#98): a trusted marker for this head means t0/t1 were already dispatched; a tick that
         # runs before those runs are listed must not dispatch them again.
-        mark = [{"login": BOT, "body": loop.ci_mark(H) + "\nCI dispatched."}]
+        mark = [{"login": BOT, "body": loop.ci_mark(H) + "\nCI dispatched.", "created_at": "2026-12-01T14:50:00Z"}]
         acts = loop.decide(snap([issue(5, labels=("agent/in-progress",))], [pr(20, 5, comments=mark)]), CFG, NOW)
         self.assertFalse([a for a in ops(acts, "dispatch") if a["workflow"] in ("t0.yml", "t1.yml")])
         self.assertFalse(ops(acts, "ci"))
         # the marker in the PR body written by publish counts too (build mode opens the PR with it)
-        p = dict(pr(20, 5), body=loop.ci_mark(H) + "\nCloses #5", author=BOT)
+        p = dict(pr(20, 5), body=loop.ci_mark(H) + "\nCloses #5", author=BOT, created_at="2026-12-01T14:55:00Z")
         self.assertFalse(ops(loop.decide(snap([], [p]), CFG, NOW), "ci"))
         # a marker for an older head, by a person, or not on the first line does not count
         for c in ({"login": BOT, "body": loop.ci_mark("b" * 40)},
@@ -227,8 +228,19 @@ class Rules(unittest.TestCase):
             acts = loop.decide(snap([], [pr(20, 5, comments=[c])]), CFG, NOW)
             self.assertEqual(ops(acts, "ci"), [{"op": "ci", "pr": 20, "sha": H, "ref": "agent/5-task",
                                                 "workflows": ["t0.yml", "t1.yml"]}], c)
-        p = dict(pr(20, 5), body=loop.ci_mark(H), author="stranger")
+        p = dict(pr(20, 5), body=loop.ci_mark(H), author="stranger", created_at="2026-12-01T14:55:00Z")
         self.assertTrue(ops(loop.decide(snap([], [p]), CFG, NOW), "ci"))
+
+    def test_ci_marker_expires_then_architect(self):
+        # A marker whose runs never appeared (a dispatch failed) is trusted for 30 minutes only: then CI is
+        # dispatched once more; a second stale marker sends the PR to the architect instead of waiting forever.
+        old = {"login": BOT, "body": loop.ci_mark(H), "created_at": "2026-12-01T14:00:00Z"}
+        acts = loop.decide(snap([], [pr(20, 5, comments=[old])]), CFG, NOW)
+        self.assertEqual(len(ops(acts, "ci")), 1)
+        acts = loop.decide(snap([], [pr(20, 5, comments=[old, dict(old, created_at="2026-12-01T14:20:00Z")])]),
+                           CFG, NOW)
+        self.assertFalse(ops(acts, "ci"))
+        self.assertEqual([a["pr"] for a in ops(acts, "architect")], [20])
 
 
     def test_board_lists(self):
@@ -277,6 +289,26 @@ class Execute(unittest.TestCase):
         gh = FakeGitHub(fail={("POST", "issues/5/labels"): 500})
         self.assertEqual(len(loop.execute(gh, acts)), 1)
         self.assertIn(("PATCH", "issues/1"), [(m, p) for m, p, _ in gh.calls])
+
+    def test_failed_dispatch_skips_its_labels_and_claim(self):
+        # Review of #98: a build or fix dispatch that fails must not leave in-progress labels, a claim or a
+        # spent fix round behind; the next tick retries from the same state.
+        acts = loop.decide(snap([issue(5, labels=("agent/queued", "agent/ready"))]), CFG, NOW)
+        gh = FakeGitHub(fail={("POST", "actions/workflows/agent-job.yml/dispatches"): 500})
+        errors = loop.execute(gh, acts)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("5", errors[0])
+        self.assertFalse(any(p.startswith("issues/5") for _, p, _ in gh.calls))
+        red = [run("t0", conclusion="failure"), run("t1")]
+        acts = loop.decide(snap([], [pr(20, 5)], red), CFG, NOW)
+        gh = FakeGitHub(fail={("POST", "actions/workflows/agent-job.yml/dispatches"): 500})
+        loop.execute(gh, acts)
+        self.assertFalse(any(p.startswith("issues/20/labels") for _, p, _ in gh.calls))
+
+    def test_transient_merge_error_is_left_for_the_next_tick(self):
+        gh = FakeGitHub(fail={("PUT", "pulls/20/merge"): 502})
+        loop.execute(gh, [{"op": "merge", "pr": 20, "sha": H, "issue": 5, "title": "T5 (#20)"}])
+        self.assertFalse(any(p == "issues/20/labels" for _, p, _ in gh.calls))
 
     def test_ci_marker_posted_before_dispatch(self):
         gh = FakeGitHub()
