@@ -312,6 +312,49 @@ class Execute(unittest.TestCase):
         loop.execute(gh, [{"op": "merge", "pr": 20, "sha": H, "issue": 5, "title": "T5 (#20)"}])
         self.assertFalse(any(p == "issues/20/labels" for _, p, _ in gh.calls))
 
+    def test_ci_refused_workflow_retried_alone(self):
+        # gpt-reviewer on #103: the marker is an intent; a refused dispatch is recorded per workflow and only
+        # that workflow is dispatched again, with no wait for the 30-minute window.
+        intent = {"login": BOT, "body": loop.ci_mark(H, ["t0.yml", "t1.yml"]), "created_at": "2026-12-01T14:50:00Z"}
+        refused = {"login": BOT, "body": loop.ci_refused_mark(H, ["t1.yml"]), "created_at": "2026-12-01T14:51:00Z"}
+        acts = loop.decide(snap([], [pr(20, 5, comments=[intent, refused])], [run("t0", status="in_progress")]),
+                           CFG, NOW)
+        self.assertEqual([a["workflows"] for a in ops(acts, "ci")], [["t1.yml"]])
+        # both refused, reverse order: both again
+        refused2 = dict(refused, body=loop.ci_refused_mark(H, ["t1.yml", "t0.yml"]))
+        acts = loop.decide(snap([], [pr(20, 5, comments=[intent, refused2])]), CFG, NOW)
+        self.assertEqual([sorted(a["workflows"]) for a in ops(acts, "ci")], [["t0.yml", "t1.yml"]])
+        # a refusal older than a newer intent does not cancel it
+        newer = dict(intent, created_at="2026-12-01T14:55:00Z")
+        acts = loop.decide(snap([], [pr(20, 5, comments=[intent, refused2, newer])]), CFG, NOW)
+        self.assertFalse(ops(acts, "ci"))
+        # a refusal for another head is ignored
+        other = dict(refused, body=loop.ci_refused_mark("b" * 40, ["t1.yml"]))
+        acts = loop.decide(snap([], [pr(20, 5, comments=[intent, other])]), CFG, NOW)
+        self.assertFalse(ops(acts, "ci"))
+
+    def test_ci_partial_refusal_recorded(self):
+        gh = FakeGitHub(fail={("POST", "actions/workflows/t1.yml/dispatches"): 422})
+        errors = loop.execute(gh, [{"op": "ci", "pr": 20, "sha": H, "ref": "agent/5-task",
+                                    "workflows": ["t0.yml", "t1.yml"]}, {"op": "board", "number": 1, "body": "b"}])
+        self.assertEqual(len(errors), 1)
+        notes = [b["body"] for m, p, b in gh.calls if p == "issues/20/comments"]
+        self.assertEqual(notes[0].splitlines()[0], loop.ci_mark(H, ["t0.yml", "t1.yml"]))
+        self.assertEqual(notes[1].splitlines()[0], loop.ci_refused_mark(H, ["t1.yml"]))
+        self.assertIn(("PATCH", "issues/1"), [(m, p) for m, p, _ in gh.calls])
+
+    def test_ci_timeout_is_not_a_refusal(self):
+        # an ambiguous timeout may have been accepted: no refusal note, the TTL decides
+        class Slow(FakeGitHub):
+            def req(self, method, path, body=None):
+                if path.endswith("t1.yml/dispatches"):
+                    self.calls.append((method, path, body))
+                    raise TimeoutError("slow")
+                return super().req(method, path, body)
+        gh = Slow()
+        loop.execute(gh, [{"op": "ci", "pr": 20, "sha": H, "ref": "agent/5-task", "workflows": ["t0.yml", "t1.yml"]}])
+        self.assertEqual(len([1 for m, p, b in gh.calls if p == "issues/20/comments"]), 1)
+
     def test_ci_marker_posted_before_dispatch(self):
         gh = FakeGitHub()
         loop.execute(gh, [{"op": "ci", "pr": 20, "sha": H, "ref": "agent/5-task",
