@@ -1,10 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "test_fixture.h"
 #include "../../tests/native/abi2/allocation_watch.h"
+#include <fstream>
 #include <memory>
 #include <cstring>
+#include <string>
 using Mod=ws::Module<ws2ports::Lfo>;
 static constexpr double tau=6.283185307179586476925286766559;
+
+// ---- the SDK's beat_clock.h is the one in use (lab 0024 §4.0 C6; LR-8)
+// The guard macro is defined only by <wirescape/beat_clock.h> from the pinned lab SDK, and this folder
+// holds no private copy, so a stray local header would be found first and fail the file check.
+#ifndef WSBEAT_BEAT_CLOCK_H
+#error "dsp.h must include <wirescape/beat_clock.h> from the pinned lab SDK"
+#endif
+static void beat_clock_is_sdk_header(){
+ const std::string local=std::string(WSLFO_SOURCE_DIR)+"/beat_clock.h";
+ VERIFY(!std::ifstream(local).good());  // no private copy beside dsp.h
+ VERIFY(wsbeat::division_beats(7.f)==1.0 && wsbeat::division_beats(2.f)==4.0);
+}
 static void descriptor(){
  const auto*d=Mod::descriptor();
  VERIFY(d->input_count==2 && d->output_count==2 && d->param_count==10);
@@ -54,4 +68,4 @@ static void random_reset(){
  for(int n=0;n<20;++n){a->run(256);b->run(256);VERIFY(!std::memcmp(a->output[0][0],b->output[0][0],256*sizeof(float)));}
  a->reset();b->reset();a->run(256);b->run(256);VERIFY(!std::memcmp(a->output[0][0],b->output[0][0],256*sizeof(float)));
 }
-int main(){descriptor();identity(1);identity(16);shapes();clock_reset();random_reset();}
+int main(){beat_clock_is_sdk_header();descriptor();identity(1);identity(16);shapes();clock_reset();random_reset();}
