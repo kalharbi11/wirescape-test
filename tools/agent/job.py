@@ -54,7 +54,7 @@ PROBE_EXPECTED = {"shell_token_env": "0", "shell_proc_token": "0", "read_proc_en
 # tree and the output folder (workflow env WORK and WORK_OUT).
 WORK, WORK_OUT = "/opt/work", "/opt/agent-out"
 TOOLS_ALLOWED = ["Read", "Glob", "Grep", "Bash", "TodoWrite", f"Edit(/{WORK}/**)", f"Write(/{WORK}/**)",
-                 f"Write(/{WORK_OUT}/**)"]
+                 f"Edit(/{WORK_OUT}/**)", f"Write(/{WORK_OUT}/**)"]
 TOOLS_DENIED = ["WebFetch", "WebSearch", "Bash(git push *)", "Bash(gh *)", "Bash(curl *)", "Bash(wget *)",
                 "Read(//proc/**)"]
 MANAGED_SETTINGS = {

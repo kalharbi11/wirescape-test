@@ -110,7 +110,8 @@ class Settings(unittest.TestCase):
         # Edit and Write run outside the shell sandbox: only the work tree and the output folder
         self.assertFalse({"Edit", "Write"} & set(s["permissions"]["allow"]))
         self.assertEqual(sorted(r for r in s["permissions"]["allow"] if r.startswith(("Edit", "Write"))),
-                         ["Edit(//opt/work/**)", "Write(//opt/agent-out/**)", "Write(//opt/work/**)"])
+                         ["Edit(//opt/agent-out/**)", "Edit(//opt/work/**)", "Write(//opt/agent-out/**)",
+                          "Write(//opt/work/**)"])
         for tool in ("WebFetch", "WebSearch", "Bash(curl *)", "Bash(gh *)"):
             self.assertIn(tool, s["permissions"]["deny"])
 

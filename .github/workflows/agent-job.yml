@@ -214,7 +214,7 @@ jobs:
               exec claude -p "Do the task in the piped message." --model "$MODEL" --max-turns "$TURNS" \
                 --setting-sources "" \
                 --permission-mode dontAsk \
-                --allowedTools "Read,Glob,Grep,Bash,TodoWrite,Edit(//opt/work/**),Write(//opt/work/**),Write(//opt/agent-out/**)" \
+                --allowedTools "Read,Glob,Grep,Bash,TodoWrite,Edit(//opt/work/**),Write(//opt/work/**),Edit(//opt/agent-out/**),Write(//opt/agent-out/**)" \
                 --disallowedTools "WebFetch,WebSearch,Bash(git push *),Bash(gh *),Bash(curl *),Bash(wget *),Read(//proc/**)"
             ' < "$RUNNER_TEMP/prompt/prompt.md" > "$RUNNER_TEMP/transcript.txt" 2>&1
           echo "model exit $?; transcript lines: $(wc -l < "$RUNNER_TEMP/transcript.txt")"

@@ -226,7 +226,7 @@ def decide(snap: dict, cfg: dict, now: dt.datetime) -> list[dict]:
                 missing = [f"{wf}.yml" for wf, (state, _) in ci.items() if state == "missing"]
                 # Dispatched runs can take a while to be listed: a marker records the dispatch per head.
                 marks = ci_marks(p, bots) if missing else []
-                fresh = [w for w in marks if not w or now - _time(w) < CI_MARK_TTL]
+                fresh = [w for w in marks if w and now - _time(w) < CI_MARK_TTL]  # no time: stale
                 if missing and fresh:
                     continue  # dispatched recently: wait for the runs to be listed
                 if missing and len(marks) >= 2:

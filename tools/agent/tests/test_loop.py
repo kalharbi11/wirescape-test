@@ -230,6 +230,8 @@ class Rules(unittest.TestCase):
                                                 "workflows": ["t0.yml", "t1.yml"]}], c)
         p = dict(pr(20, 5), body=loop.ci_mark(H), author="stranger", created_at="2026-12-01T14:55:00Z")
         self.assertTrue(ops(loop.decide(snap([], [p]), CFG, NOW), "ci"))
+        p = dict(pr(20, 5), body=loop.ci_mark(H), author=BOT)  # a marker with no time counts as stale
+        self.assertTrue(ops(loop.decide(snap([], [p]), CFG, NOW), "ci"))
 
     def test_ci_marker_expires_then_architect(self):
         # A marker whose runs never appeared (a dispatch failed) is trusted for 30 minutes only: then CI is
