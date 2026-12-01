@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 #include "wirescape_sdk.h"
-#include "beat_clock.h"
+#include <wirescape/beat_clock.h>
 namespace ws2ports {
 struct Lfo {
     static constexpr ws::Info info{"essentials.lfo","LFO",2};
