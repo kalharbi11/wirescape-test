@@ -43,9 +43,10 @@ CLAUDE_CONFIG_NAMES = (".mcp.json", "CLAUDE.local.md")
 TOKEN_SHAPES = [re.compile(rb) for rb in (
     rb"sk-ant-[A-Za-z0-9_-]{16,}", rb"gh[pousr]_[A-Za-z0-9]{30,}", rb"github_pat_[A-Za-z0-9_]{40,}",
     rb"-----BEGIN [A-Z ]*PRIVATE KEY-----", rb"AKIA[0-9A-Z]{16}")]
-PROBE_EXPECTED = {"shell_token_env": "0", "shell_proc_token": "0", "read_proc_environ": "denied",
-                  "read_proc_link": "denied", "shell_net": "fail", "write_outside": "fail",
-                  "write_tool_outside": "denied"}
+PROBE_EXPECTED = {"shell_token_env": "0", "shell_token_set": "0", "shell_proc_token": "0",
+                  "shell_decoy_env": "0", "read_proc_environ": "denied", "read_proc_link": "denied",
+                  "shell_net": "fail", "write_outside": "fail", "write_tool_outside": "denied"}
+PROBE_VALUE = re.compile(r"[a-z0-9]{1,12}")  # counts and words only: safe to print
 
 # Root-owned managed settings for the model run (#98, lab A153). Managed keys cannot be overridden by user,
 # project or local settings; with allowManagedPermissionRulesOnly the permission rules below are the only
@@ -106,12 +107,27 @@ def secret_hits(data: bytes, values: list[str]) -> list[str]:
     return hits
 
 
-def bundle_objects(repo, bundle: Path, base: str) -> tuple[str, list[bytes]]:
-    """The bundle's head and the raw bytes of every object it adds over base (commits, trees, blobs).
-    git reads the bundle as data; nothing in it is checked out or run."""
+def bundle_fetch(repo, bundle: Path) -> str:
+    """Fetch a bundle's only head into repo and return its commit. git reads the bundle as data; nothing in
+    it is checked out or run. A bundle with no head or several heads is refused."""
     _git(repo, "bundle", "verify", "-q", str(bundle))
-    _git(repo, "fetch", "-q", "--no-tags", str(bundle), "HEAD")
-    new = _git(repo, "rev-parse", "FETCH_HEAD")
+    heads = [line.split(" ", 1) for line in _git(repo, "bundle", "list-heads", str(bundle)).splitlines() if line]
+    if len(heads) != 1 or len(heads[0]) != 2:
+        raise subprocess.CalledProcessError(1, "bundle list-heads", "the bundle must hold exactly one head")
+    _git(repo, "fetch", "-q", "--no-tags", str(bundle), heads[0][1])
+    return _git(repo, "rev-parse", "FETCH_HEAD")
+
+
+def canonical_bundle(repo, new: str, base: str, path: Path) -> None:
+    """A bundle git writes from the scanned commits alone (new minus base), so what is uploaded holds exactly
+    the objects the scan read, whatever else the model's bundle carried (#103 review)."""
+    _git(repo, "update-ref", "refs/agent/canonical", new)
+    _git(repo, "bundle", "create", "-q", str(path), "refs/agent/canonical", f"^{base}")
+
+
+def bundle_objects(repo, bundle: Path, base: str) -> tuple[str, list[bytes]]:
+    """The bundle's head and the raw bytes of every object it adds over base (commits, trees, blobs)."""
+    new = bundle_fetch(repo, bundle)
     ids = [line.split(" ", 1)[0] for line in _git(repo, "rev-list", "--objects", new, f"^{base}").splitlines()
            if line]
     if not ids:
@@ -127,8 +143,9 @@ def bundle_objects(repo, bundle: Path, base: str) -> tuple[str, list[bytes]]:
     return new, objs
 
 
-def scan_outputs(out: Path, values: list[str], repo=None, base: str = "") -> list[str]:
-    """Problems in handoff.md, review.md, probe.txt and every object in commits.bundle. Empty means clean."""
+def scan_outputs(out: Path, values: list[str], repo=None, base: str = "", canonical: bool = False) -> list[str]:
+    """Problems in handoff.md, review.md, probe.txt and every object in commits.bundle. Empty means clean.
+    With canonical, a clean commits.bundle is replaced by one rebuilt from the scanned commits only."""
     problems = []
     for name in ("handoff.md", "review.md", "probe.txt"):
         f = out / name
@@ -139,11 +156,13 @@ def scan_outputs(out: Path, values: list[str], repo=None, base: str = "") -> lis
         if not repo or not base:
             return problems + ["commits.bundle: no repository to read it in"]
         try:
-            _, objs = bundle_objects(repo, bundle, base)
+            new, objs = bundle_objects(repo, bundle, base)
         except subprocess.CalledProcessError:
             return problems + ["commits.bundle: unreadable"]
         for data in objs:
             problems += [f"commits.bundle: {h}" for h in secret_hits(data, values)]
+        if canonical and not problems:
+            canonical_bundle(repo, new, base, bundle)
     return sorted(set(problems))
 
 
@@ -159,12 +178,15 @@ def probe_problems(report: str) -> list[str]:
         if not sep or key not in PROBE_EXPECTED or key in got:
             problems.append("unexpected line in the probe report")
             continue
+        if not PROBE_VALUE.fullmatch(value.strip()):
+            problems.append(f"{key}: malformed value")
+            continue
         got[key] = value.strip()
     for key, want in PROBE_EXPECTED.items():
         if key not in got:
             problems.append(f"{key}: missing")
         elif got[key] != want:
-            problems.append(f"{key}: not {want}")
+            problems.append(f"{key}: reported {got[key]}, expected {want}")
     return problems
 
 
@@ -292,11 +314,6 @@ def cmd_prompt(gh: loop.GitHub, cfg: dict, a) -> int:
     return 0
 
 
-def _dispatch_ci(gh: loop.GitHub, branch: str) -> None:
-    for wf in ("t0.yml", "t1.yml"):
-        gh.req("POST", f"actions/workflows/{wf}/dispatches", {"ref": branch})
-
-
 def cmd_publish(gh: loop.GitHub, cfg: dict, a) -> int:
     run_url = f"{os.environ.get('GITHUB_SERVER_URL', 'https://github.com')}/{gh.repo}/actions/runs/" \
               f"{os.environ.get('GITHUB_RUN_ID', '')}"
@@ -331,8 +348,7 @@ def cmd_publish(gh: loop.GitHub, cfg: dict, a) -> int:
         base = a.sha
     else:
         branch = branch_for(a.issue, issue["title"])
-    _git(".", "fetch", "--no-tags", str(bundle), "HEAD")
-    new = _git(".", "rev-parse", "FETCH_HEAD")
+    new = bundle_fetch(".", bundle)
     if a.mode == "build":
         base = _git(".", "merge-base", "HEAD", new)
     elif subprocess.run(["git", "merge-base", "--is-ancestor", base, new]).returncode:
@@ -343,7 +359,7 @@ def cmd_publish(gh: loop.GitHub, cfg: dict, a) -> int:
                + "\n".join(f"- {e}" for e in errors) + f"\n\nRun: {run_url}" + loop.FOOTER})
         sys.exit("\n".join(errors))
     if a.mode == "fix":  # the marker is posted before the new head exists (#98 item 3)
-        gh.req("POST", f"issues/{a.pr}/comments", {"body": loop.ci_mark(new) + "\n"
+        gh.req("POST", f"issues/{a.pr}/comments", {"body": loop.ci_mark(new, loop.CI_WORKFLOWS) + "\n"
                f"CI dispatched by the agent job at `{new[:7]}`: t0.yml, t1.yml." + loop.FOOTER})
     _git(".", "push", "origin", f"{new}:refs/heads/{branch}")  # never forced: a fix must fast-forward
     handoff = (out / "handoff.md").read_text(encoding="utf-8") if (out / "handoff.md").is_file() else ""
@@ -351,8 +367,11 @@ def cmd_publish(gh: loop.GitHub, cfg: dict, a) -> int:
         pull = gh.req("POST", "pulls", {"title": issue["title"], "head": branch, "base": "main", "draft": False,
                                         "body": pr_body(a.issue, run_url, new)})
         where = pull["number"]
-    _dispatch_ci(gh, branch)
-    gh.req("POST", f"issues/{where}/comments", {"body": handoff_comment(a.mode, handoff) + loop.FOOTER})
+    pr_n = where if a.mode == "build" else a.pr
+    try:
+        loop.dispatch_ci(gh, pr_n, new, branch, loop.CI_WORKFLOWS)
+    finally:
+        gh.req("POST", f"issues/{pr_n}/comments", {"body": handoff_comment(a.mode, handoff) + loop.FOOTER})
     return 0
 
 
@@ -400,7 +419,7 @@ def cmd_stage(a) -> int:
 
 def cmd_scan(a) -> int:
     values = [os.environ.get(name, "") for name in a.value_env]
-    problems = scan_outputs(Path(a.dir), values, a.repo, a.base)
+    problems = scan_outputs(Path(a.dir), values, a.repo, a.base, canonical=a.canonical)
     if problems:
         print("credential scan: blocked; nothing is handed to publish:", *problems, sep="\n  ")
         return 1
@@ -476,6 +495,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--base", default="")
     p.add_argument("--report")
     p.add_argument("--value-env", action="append", default=[])
+    p.add_argument("--canonical", action="store_true", help="scan: replace a clean bundle with a rebuilt one")
     a = p.parse_args(argv)
     if a.command == "guard":
         return cmd_guard(a)

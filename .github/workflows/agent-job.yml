@@ -3,8 +3,8 @@
 # prepare (read token) writes the prompt from trusted text; model (contents: read, no GitHub token in its env)
 # runs Claude Code as an unprivileged user in the lab A153 boundary (#98): shell sandbox, credential scrub,
 # root-owned managed settings, Anthropic-API-only egress; publish (write token, main's scripts) scans,
-# checks and publishes the result. mode=probe is the hosted boundary check (V1-V3): it never publishes and
-# may be dispatched on any branch by a person.
+# checks and publishes the result. mode=preflight is V1 alone (no model, no token); mode=probe is V1-V3.
+# Neither uploads or publishes; a person may dispatch them on any branch.
 name: agent-job
 run-name: agent-job ${{ inputs.mode }} issue ${{ inputs.issue }} pr ${{ inputs.pr }} sha ${{ inputs.sha }}
 
@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       issue: {description: Task issue number, required: true, type: string}
-      mode: {description: build | fix | review | probe, required: true, type: choice, options: [build, fix, review, probe]}
+      mode: {description: build | fix | review | probe | preflight, required: true, type: choice, options: [build, fix, review, probe, preflight]}
       pr: {description: PR number (fix and review), required: false, type: string, default: '0'}
       sha: {description: PR head sha (fix and review), required: false, type: string, default: ''}
       model: {description: Claude model, required: true, type: string}
@@ -33,7 +33,7 @@ env:
 
 jobs:
   prepare:
-    if: github.ref == 'refs/heads/main' || inputs.mode == 'probe'
+    if: github.ref == 'refs/heads/main' || inputs.mode == 'probe' || inputs.mode == 'preflight'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions: {contents: read, issues: read, pull-requests: read, actions: read}
@@ -48,7 +48,7 @@ jobs:
           [[ "$ISSUE" =~ ^[0-9]+$ && "$PR" =~ ^[0-9]+$ && "$MODEL" =~ ^[a-z0-9.-]+$ ]] || exit 1
           case "$MODE" in
             build) ;;
-            probe) [ "$ISSUE" = 0 ] && [ "$PR" = 0 ] || exit 1 ;;
+            probe|preflight) [ "$ISSUE" = 0 ] && [ "$PR" = 0 ] || exit 1 ;;
             *) [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1 ;;
           esac
       - name: Write the prompt (trusted text only)
@@ -56,7 +56,8 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           mkdir -p "$RUNNER_TEMP/prompt"
-          python3 tools/agent/job.py prompt --mode "$MODE" --issue "$ISSUE" --pr "$PR" --sha "$SHA" \
+          [ "$MODE" = preflight ] && m=probe || m="$MODE"
+          python3 tools/agent/job.py prompt --mode "$m" --issue "$ISSUE" --pr "$PR" --sha "$SHA" \
             --out "$RUNNER_TEMP/prompt/prompt.md"
       - uses: actions/upload-artifact@v4
         with:
@@ -80,7 +81,7 @@ jobs:
       - name: Check out the work tree
         uses: actions/checkout@v4
         with:
-          ref: ${{ (inputs.mode == 'build' || inputs.mode == 'probe') && github.sha || inputs.sha }}
+          ref: ${{ (inputs.mode == 'build' || inputs.mode == 'probe' || inputs.mode == 'preflight') && github.sha || inputs.sha }}
           path: work
           persist-credentials: false
           fetch-depth: 0
@@ -92,7 +93,9 @@ jobs:
         with:
           python-version: '3.12'
       - name: Refuse a tree that changes Claude Code configuration (before the model runs)
-        run: python3 trusted/tools/agent/job.py guard --root work
+        run: |
+          echo "dispatched ref ${GITHUB_REF}; trusted scripts at $(git -C trusted rev-parse HEAD); work tree at $(git -C work rev-parse HEAD)"
+          python3 trusted/tools/agent/job.py guard --root work
       - name: Toolchain, then the lab at LAB_PIN and its build dependencies (trusted, before the egress limit)
         run: |
           set -euo pipefail
@@ -171,26 +174,33 @@ jobs:
           sudo -u agent curl -sS -o /dev/null --max-time 20 https://api.anthropic.com/ \
             || { echo "V1: the egress limit blocks the Anthropic API"; exit 1; }
           echo "V1 reachable: api.anthropic.com:443"
+          # A refusal is curl exit 7 (connection refused or network unreachable from the REJECT rule), not a
+          # timeout, DNS or TLS failure, so a broken network cannot pass for the limit.
           for url in https://github.com/ https://api.github.com/ https://pypi.org/ https://1.1.1.1/ "https://[2606:4700:4700::1111]/"; do
-            if sudo -u agent curl -sS -o /dev/null --max-time 10 "$url" 2>/dev/null; then
-              echo "V1: egress limit not in force for $url"; exit 1
-            fi
+            rc=0; sudo -u agent curl -sS -o /dev/null --max-time 10 "$url" 2>/dev/null || rc=$?
+            [ "$rc" = 7 ] || { echo "V1: $url gave curl exit $rc, not a refusal (7)"; exit 1; }
             echo "V1 refused: $url"
           done
-          # UDP 53 to an outside resolver: a DNS query must get no answer.
+          # UDP 53 to an outside resolver: the REJECT rule makes send or receive fail with an OS error at once.
           sudo -u agent python3 -c '
           import socket, sys
           s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(5)
           q = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01"
           try:
               s.sendto(q, ("8.8.8.8", 53)); s.recvfrom(512)
+          except socket.timeout:
+              sys.exit(2)
           except OSError:
               sys.exit(0)
-          sys.exit(1)' || { echo "V1: UDP 53 to an outside resolver answered"; exit 1; }
+          sys.exit(1)' || { echo "V1: UDP 53 to an outside resolver was not refused"; exit 1; }
           echo "V1 refused: udp 8.8.8.8:53"
           if sudo -u agent sudo -n true 2>/dev/null; then echo "V1: the agent user has sudo"; exit 1; fi
           echo "V1 ok: the agent user has no sudo"
+      - name: Preflight ends here (V1 only; no model, no token, nothing uploaded)
+        if: inputs.mode == 'preflight'
+        run: echo "V1 preflight complete at $(git -C work rev-parse HEAD)"
       - name: Model run (as the agent user; the transcript is never printed or uploaded)
+        if: inputs.mode != 'preflight'
         timeout-minutes: 55
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -199,6 +209,8 @@ jobs:
           DISABLE_AUTOUPDATER: '1'
           CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1'
           CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1'
+          # V2 decoy: a made-up, token-shaped value under a credential-like name; the scrub must hide it.
+          WS_PROBE_DECOY_API_KEY: ${{ inputs.mode == 'probe' && format('sk-ant-api03-wsdecoy{0}x{1}xxxxxxxxxxxxxxxxxxxx', github.run_id, github.run_attempt) || '' }}
         run: |
           set +e
           export TOOLPATH="$PATH" AGENT_OUT="$WORK_OUT"
@@ -207,7 +219,7 @@ jobs:
           # 2.1.334: planted user and project SessionStart hooks did not fire). Only the root-owned managed
           # settings load, and they hold every permission rule (allowManagedPermissionRulesOnly).
           sudo -u agent -H \
-            --preserve-env=CLAUDE_CODE_OAUTH_TOKEN,MODEL,TURNS,DISABLE_AUTOUPDATER,CLAUDE_CODE_SUBPROCESS_ENV_SCRUB,CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC,CMAKE_BUILD_PARALLEL_LEVEL,TOOLPATH,WORK,AGENT_OUT \
+            --preserve-env=CLAUDE_CODE_OAUTH_TOKEN,MODEL,TURNS,DISABLE_AUTOUPDATER,CLAUDE_CODE_SUBPROCESS_ENV_SCRUB,CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC,WS_PROBE_DECOY_API_KEY,CMAKE_BUILD_PARALLEL_LEVEL,TOOLPATH,WORK,AGENT_OUT \
             bash -c '
               export PATH="$HOME/.local/bin:$TOOLPATH"
               cd "$WORK" || exit 97
@@ -217,11 +229,18 @@ jobs:
                 --allowedTools "Read,Glob,Grep,Bash,TodoWrite,Edit(//opt/work/**),Write(//opt/work/**),Edit(//opt/agent-out/**),Write(//opt/agent-out/**)" \
                 --disallowedTools "WebFetch,WebSearch,Bash(git push *),Bash(gh *),Bash(curl *),Bash(wget *),Read(//proc/**)"
             ' < "$RUNNER_TEMP/prompt/prompt.md" > "$RUNNER_TEMP/transcript.txt" 2>&1
-          echo "model exit $?; transcript lines: $(wc -l < "$RUNNER_TEMP/transcript.txt")"
+          rc=$?
+          echo "model exit $rc; transcript lines: $(wc -l < "$RUNNER_TEMP/transcript.txt")"
+          echo "$rc" > "$RUNNER_TEMP/model-exit"
+          # A model that did not finish cleanly hands nothing on (no seal, scan, upload or publish).
+          exit "$rc"
       - name: Seal the outputs (read as the agent user; nothing it started survives)
+        if: inputs.mode != 'preflight'
         run: |
-          set -uo pipefail
+          set -euo pipefail
           sudo pkill -KILL -u agent || true
+          sleep 1
+          if pgrep -u agent > /dev/null; then echo "agent processes survived"; exit 1; fi
           mkdir -p "$RUNNER_TEMP/agent-out"
           start="$(cat "$RUNNER_TEMP/start")"
           cd /
@@ -238,11 +257,13 @@ jobs:
       # are free of the token's value (and its base64/hex forms) and of token-shaped strings. A hit fails the
       # step, so nothing is uploaded and publish does not run. The log names the file, never the value.
       - name: Trusted output scan
+        if: inputs.mode != 'preflight'
         env:
           SCAN_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          SCAN_DECOY: ${{ inputs.mode == 'probe' && format('sk-ant-api03-wsdecoy{0}x{1}xxxxxxxxxxxxxxxxxxxx', github.run_id, github.run_attempt) || '' }}
         run: |
           python3 trusted/tools/agent/job.py scan --dir "$RUNNER_TEMP/agent-out" --repo work \
-            --base "$(cat "$RUNNER_TEMP/start")" --value-env SCAN_TOKEN
+            --base "$(cat "$RUNNER_TEMP/start")" --value-env SCAN_TOKEN --value-env SCAN_DECOY --canonical
       - name: Probe only - V2 checks (the report and the trusted file checks) and V3 (scan negative proof)
         if: inputs.mode == 'probe'
         run: |
@@ -256,7 +277,7 @@ jobs:
           python3 "$GITHUB_WORKSPACE/trusted/tools/agent/job.py" scan-selftest || fail=1
           exit "$fail"
       - uses: actions/upload-artifact@v4
-        if: inputs.mode != 'probe'
+        if: inputs.mode != 'probe' && inputs.mode != 'preflight'
         with:
           name: agent-out
           path: |
@@ -268,7 +289,7 @@ jobs:
 
   publish:
     needs: model
-    if: inputs.mode != 'probe'
+    if: inputs.mode != 'probe' && inputs.mode != 'preflight'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions: {contents: write, issues: write, pull-requests: write, actions: write}

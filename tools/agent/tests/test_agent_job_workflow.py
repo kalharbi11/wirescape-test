@@ -111,6 +111,27 @@ class AgentJobWorkflowTest(unittest.TestCase):
         for needle in ("ws-probe-hook-fired", "ws-probe-outside", "probe-check", "scan-selftest"):
             self.assertIn(needle, probe)
 
+    def test_preflight_runs_no_model_and_holds_no_token(self):
+        # gpt-reviewer on #103: V1 alone, with zero model invocations and no access to the OAuth token
+        for needle in ("Model run", "Seal the outputs", "Trusted output scan"):
+            self.assertIn("if: inputs.mode != 'preflight'", self.body(needle), needle)
+        self.assertIn("inputs.mode != 'preflight'", self.st[index(self.st, "actions/upload-artifact")][1])
+        self.assertIn("inputs.mode != 'preflight'", self.publish.split("steps:", 1)[0])
+        secret_steps = [name for name, body in self.st if "secrets." in body]
+        self.assertEqual(secret_steps, [n for n, _ in self.st if n.startswith(("Model run", "Trusted output scan"))])
+        self.assertLess(index(self.st, "Egress limit"), index(self.st, "Preflight ends here"))
+
+    def test_refusals_are_curl_exit_7(self):
+        step = self.body("Egress limit for the agent user")
+        self.assertIn('[ "$rc" = 7 ]', step)
+        self.assertIn("except socket.timeout", step)
+
+    def test_fail_closed_model_and_seal(self):
+        self.assertIn('exit "$rc"', self.body("Model run"))
+        self.assertIn("set -euo pipefail", self.body("Seal the outputs"))
+        self.assertIn("--canonical", self.body("Trusted output scan"))
+        self.assertIn("--value-env SCAN_DECOY", self.body("Trusted output scan"))
+
 
 if __name__ == "__main__":
     unittest.main()

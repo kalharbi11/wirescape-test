@@ -27,27 +27,35 @@ REVIEW_CHANGES = re.compile(r"Changes requested ([0-9a-f]{7}):\s*$")
 RUN_TITLE = re.compile(r"agent-job (build|fix|review) issue (\d+) pr (\d+) sha ([0-9a-f]*)\s*$")
 BRANCH_RE = re.compile(r"agent/(\d+)-")
 JOB_WF = "agent-job.yml"
-CI_MARK = re.compile(r"<!-- agent-loop:ci ([0-9a-f]{40}) -->\s*$")
+CI_MARK = re.compile(r"<!-- agent-loop:ci(-refused)? ([0-9a-f]{40})((?: [a-z0-9]+\.yml)*) -->\s*$")
+CI_WORKFLOWS = ["t0.yml", "t1.yml"]
 CI_MARK_TTL = dt.timedelta(minutes=30)
 
 
-def ci_mark(sha: str) -> str:
-    """First line of the trusted note that records a t0/t1 dispatch for one head (#98 item 3)."""
-    return f"<!-- agent-loop:ci {sha} -->"
+def ci_mark(sha: str, workflows: list[str] | None = None) -> str:
+    """First line of the trusted note that records the intent to dispatch t0/t1 for one head (#98 item 3)."""
+    return f"<!-- agent-loop:ci {sha} {' '.join(workflows or CI_WORKFLOWS)} -->"
 
 
-def ci_marks(p: dict, bots: set[str]) -> list[str]:
-    """Times of the bot comments, or the bot-written PR body, whose first line marks this head's dispatch."""
+def ci_refused_mark(sha: str, workflows: list[str]) -> str:
+    """First line of the note that records workflows GitHub refused to dispatch for one head."""
+    return f"<!-- agent-loop:ci-refused {sha} {' '.join(workflows)} -->"
+
+
+def ci_marks(p: dict, bots: set[str], wf: str) -> list[str]:
+    """Times of this head's dispatch intents for wf (bot comments, or the bot-written PR body) that no later
+    refusal for wf cancels. A missing time sorts first, so it counts as stale."""
     texts = [(c["body"], c.get("created_at", "")) for c in p["comments"] if c["login"] in bots]
     if p.get("author") in bots:
         texts.append((p.get("body") or "", p.get("created_at", "")))
-    out = []
+    intents, refusals = [], []
     for text, when in texts:
         first = text.splitlines()[0] if text else ""
         m = CI_MARK.match(first)
-        if m and m[1] == p["head_sha"]:
-            out.append(when)
-    return out
+        if m and m[2] == p["head_sha"] and wf in (m[3].split() or CI_WORKFLOWS):
+            (refusals if m[1] else intents).append(when or "")
+    last_refusal = max(refusals, default=None)
+    return [w for w in intents if last_refusal is None or w > last_refusal]
 
 
 # ----------------------------------------------------------------------------- task block, globs
@@ -224,17 +232,25 @@ def decide(snap: dict, cfg: dict, now: dt.datetime) -> list[dict]:
             ci = {wf: _ci(snap["runs"], wf, head) for wf in ("t0", "t1")}
             if not docs_only:
                 missing = [f"{wf}.yml" for wf, (state, _) in ci.items() if state == "missing"]
-                # Dispatched runs can take a while to be listed: a marker records the dispatch per head.
-                marks = ci_marks(p, bots) if missing else []
-                fresh = [w for w in marks if w and now - _time(w) < CI_MARK_TTL]  # no time: stale
-                if missing and fresh:
-                    continue  # dispatched recently: wait for the runs to be listed
-                if missing and len(marks) >= 2:
+                # Dispatched runs can take a while to be listed: a marker records the intent per head and
+                # workflow; a refusal cancels it, and an intent counts for CI_MARK_TTL only.
+                send, waiting, stuck = [], False, False
+                for wf in missing:
+                    marks = ci_marks(p, bots, wf)
+                    if any(w and now - _time(w) < CI_MARK_TTL for w in marks):  # no time: stale
+                        waiting = True
+                    elif len(marks) >= 2:
+                        stuck = True
+                    else:
+                        send.append(wf)
+                if stuck:
                     acts.append({"op": "architect", "pr": n, "run": None,
                                  "why": "t0/t1 were dispatched twice for this head and never started"})
                     continue
+                if send:
+                    acts.append({"op": "ci", "pr": n, "sha": head, "ref": p["branch"], "workflows": send})
                 if missing:
-                    acts.append({"op": "ci", "pr": n, "sha": head, "ref": p["branch"], "workflows": missing})
+                    continue  # not green or red until both runs exist
             green = docs_only or all(s == "green" for s, _ in ci.values())
             red = [r for s, r in ci.values() if s == "red"] if not docs_only else []
             verdicts = [c["body"].splitlines()[0] for c in p["comments"]
@@ -444,11 +460,10 @@ def _execute_one(gh: GitHub, a: dict, state: dict) -> None:
         gh.req("POST", f"actions/workflows/{a['workflow']}/dispatches", {"ref": a["ref"], "inputs": a["inputs"]})
         state["last_dispatch"] = a
     elif op == "ci":
-        # The marker goes first: a tick that sees the new runs missing still sees the marker.
-        gh.req("POST", f"issues/{a['pr']}/comments", {"body": ci_mark(a["sha"]) + "\n"
+        # The intent goes first: a tick that sees the new runs missing still sees it.
+        gh.req("POST", f"issues/{a['pr']}/comments", {"body": ci_mark(a["sha"], a["workflows"]) + "\n"
                f"CI dispatched by the agent loop at `{a['sha'][:7]}`: {', '.join(a['workflows'])}." + FOOTER})
-        for wf in a["workflows"]:
-            gh.req("POST", f"actions/workflows/{wf}/dispatches", {"ref": a["ref"]})
+        dispatch_ci(gh, a["pr"], a["sha"], a["ref"], a["workflows"])
     elif op == "merge":
         try:
             got = gh.req("PUT", f"pulls/{a['pr']}/merge", {"merge_method": "squash", "sha": a["sha"],
@@ -472,6 +487,25 @@ def _execute_one(gh: GitHub, a: dict, state: dict) -> None:
             gh.req("PATCH", f"issues/{a['number']}", {"body": a["body"]})
         else:
             gh.req("POST", "issues", {"title": BOARD_TITLE, "body": a["body"]})
+
+
+def dispatch_ci(gh: GitHub, pr: int, sha: str, ref: str, workflows: list[str]) -> None:
+    """Dispatch each workflow; record the ones GitHub refused (an HTTP error) so the next tick retries only
+    those. A timeout may have been accepted: it is not recorded, and the intent's TTL decides."""
+    refused, first_error = [], None
+    for wf in workflows:
+        try:
+            gh.req("POST", f"actions/workflows/{wf}/dispatches", {"ref": ref})
+        except urllib.error.HTTPError as e:
+            refused.append(wf)
+            first_error = first_error or e
+        except OSError as e:
+            first_error = first_error or e
+    if refused:
+        gh.req("POST", f"issues/{pr}/comments", {"body": ci_refused_mark(sha, refused) + "\n"
+               f"GitHub refused to dispatch {', '.join(refused)} at `{sha[:7]}`; the next tick retries." + FOOTER})
+    if first_error:
+        raise first_error
 
 
 def find_run(gh: GitHub, dispatched: dict | None) -> str:

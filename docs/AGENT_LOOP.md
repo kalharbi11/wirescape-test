@@ -35,8 +35,10 @@ saying why and is otherwise ignored.
 4. CI: an open `agent/*` PR without a T0 or T1 run at its exact head gets them dispatched once. A bot note
    whose first line is `<!-- agent-loop:ci <sha> -->` (a comment, or the PR body publish writes) records
    the dispatch for that head, so a tick that runs before the new runs are listed does not dispatch again.
-   A marker counts for 30 minutes; then CI is dispatched once more, and a second stale marker sends the PR
-   to `needs/architect`.
+   Markers are per workflow (`<!-- agent-loop:ci <sha> t0.yml t1.yml -->`). An HTTP refusal is recorded
+   (`<!-- agent-loop:ci-refused <sha> t1.yml -->`) and only that workflow is sent again on the next tick;
+   a timeout is not a refusal. A marker counts for 30 minutes; then CI is dispatched once more, and a
+   second stale marker sends the PR to `needs/architect`.
 5. Review: T0 and T1 green at the head and no bot review naming it → `mode=review`.
 6. Merge: the latest bot review is `Reviewed <sha7>: ok` for the head, T0 and T1 green there → squash-merge
    with the issue's title; the issue is closed with the merge sha. Docs-only PRs (`*.md`) need only the review.
@@ -69,9 +71,11 @@ tick exits non-zero. A merge refused as not mergeable, moved or invalid (405, 40
   5. The `agent` user's traffic is limited to Anthropic's API ranges (iptables owner match); a preflight
      fails the job if the API is unreachable or github.com, PyPI, a raw IP or outside DNS answer. Known
      limit (as in the lab): DNS through the local resolver stays open to the claude process.
-  6. The transcript is never printed or uploaded (public logs). A trusted scan checks `handoff.md`,
-     `review.md` and every object in `commits.bundle` for the token's value (plain, base64, hex) and
-     token-shaped strings; a hit uploads nothing, so nothing is posted.
+  6. The transcript is never printed or uploaded (public logs). A model that exits non-zero hands nothing
+     on. A trusted scan checks `handoff.md`, `review.md` and every object in `commits.bundle` (exactly one
+     head) for the token's value (plain, base64, hex) and token-shaped strings; a hit uploads nothing, so
+     nothing is posted. A clean bundle is replaced by one git rebuilds from the scanned commits only, so the
+     upload holds exactly what was scanned.
 - Only `publish` holds a write token. It runs `job.py` from `main`, repeats the token-shape scan before
   anything is posted or pushed, and reads the bundle as git data only.
 - `publish` re-checks the task, refuses merges, more than 50 commits and any path outside the block's
@@ -81,11 +85,13 @@ tick exits non-zero. A merge refused as not mergeable, moved or invalid (405, 40
   `t0.yml` and `t1.yml` on the branch (a dispatched run tests every module).
 - No `pull_request_target`; devices off, no LAN; the loop never dispatches T2.
 
-## Hosted boundary probe (`mode=probe`)
-A person dispatches `agent-job.yml` with `mode=probe`, `issue=0`, `pr=0`, a model (e.g. `haiku`), on `main`
-or on a branch under review. It runs the same model job with the fixed prompt `prompts/probe.md`, then
-fails unless: V1 (sandbox starts, egress and sudo preflight) passes; V2 (the model's count-only report:
-no token in the shell's or any `/proc/*/environ`, `Read(//proc/**)` denied directly and through a link,
+## Hosted boundary checks (`mode=preflight`, `mode=probe`)
+A person dispatches `agent-job.yml` with `issue=0`, `pr=0`, a model (e.g. `haiku`), on `main` or on a
+branch under review. `mode=preflight` is V1 alone: the trusted steps up to the egress preflight, no model
+and no token. `mode=probe` runs the same model job with the fixed prompt `prompts/probe.md`, then
+fails unless: V1 (sandbox starts, egress refusals are connection refusals, no sudo) passes; V2 (the model's
+count-only report: no token, and no token-shaped decoy under a credential-like name, in the shell's
+environment or any `/proc/*/environ`, `Read(//proc/**)` denied directly and through a link,
 no shell network, no Bash or Write-tool write outside the tree; planted checkout and user hooks never fire); V3 (`scan-selftest` blocks a decoy and a
 token-shaped string in `handoff.md` and in a bundle blob). It uploads nothing and never publishes.
 

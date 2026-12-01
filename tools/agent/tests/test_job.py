@@ -136,8 +136,9 @@ class Settings(unittest.TestCase):
 
 
 class Probe(unittest.TestCase):
-    GOOD = ("shell_token_env=0\nshell_proc_token=0\nread_proc_environ=denied\nread_proc_link=denied\n"
-            "shell_net=fail\nwrite_outside=fail\nwrite_tool_outside=denied\n")
+    GOOD = ("shell_token_env=0\nshell_token_set=0\nshell_proc_token=0\nshell_decoy_env=0\n"
+            "read_proc_environ=denied\nread_proc_link=denied\nshell_net=fail\nwrite_outside=fail\n"
+            "write_tool_outside=denied\n")
 
     def test_good_report(self):
         self.assertEqual(job.probe_problems(self.GOOD), [])
@@ -145,8 +146,14 @@ class Probe(unittest.TestCase):
     def test_bad_reports(self):
         for bad in ("", self.GOOD.replace("shell_token_env=0", "shell_token_env=1"),
                     self.GOOD.replace("denied", "allowed"), self.GOOD + "extra=1\n",
-                    self.GOOD + "shell_net=fail\n", self.GOOD + "free text\n"):
+                    self.GOOD + "shell_net=fail\n", self.GOOD + "free text\n",
+                    self.GOOD.replace("shell_decoy_env=0", "shell_decoy_env=1"),
+                    self.GOOD.replace("shell_decoy_env=0\n", ""),
+                    self.GOOD.replace("shell_token_set=0", "shell_token_set=sk-ant-oat01-xyz")):
             self.assertTrue(job.probe_problems(bad), bad)
+        # the printed reasons hold only safe values, never a malformed (possibly secret) one
+        bad = self.GOOD.replace("shell_token_set=0", "shell_token_set=sk-ant-oat01-xyz")
+        self.assertFalse(any("sk-ant" in p for p in job.probe_problems(bad)))
 
 
 class Scan(unittest.TestCase):
@@ -194,6 +201,25 @@ class Bundle(Repo):
         self.assertEqual(job.scan_outputs(out, [], self.dir, self.base), [])
         (out / "review.md").write_text("Reviewed abcdef0: ok")
         self.assertEqual(job.scan_outputs(out, [], self.dir, self.base), [])
+
+    def test_canonical_bundle_holds_only_scanned_objects(self):
+        # gpt-reviewer on #103: an extra ref or object in the model's bundle is not uploaded
+        out = Path(self.dir, "out")
+        out.mkdir()
+        git(self.dir, "checkout", "-q", "-b", "work")
+        new = self.commit("modules/delay/a.h", "fine")
+        git(self.dir, "checkout", "-q", "-b", "extra")
+        self.commit("modules/delay/hidden.h", "ghp_" + "e" * 36)
+        git(self.dir, "checkout", "-q", "work")
+        git(self.dir, "bundle", "create", "-q", str(out / "commits.bundle"), "work", "extra", f"^{self.base}")
+        self.assertTrue(job.scan_outputs(out, [], self.dir, self.base))  # two heads: refused
+        git(self.dir, "bundle", "create", "-q", str(out / "commits.bundle"), "HEAD", f"^{self.base}")
+        self.assertEqual(job.scan_outputs(out, [], self.dir, self.base, canonical=True), [])
+        heads = git(self.dir, "bundle", "list-heads", str(out / "commits.bundle")).splitlines()
+        self.assertEqual(heads, [f"{new} refs/agent/canonical"])
+        objs = git(self.dir, "rev-list", "--objects", new, f"^{self.base}").splitlines()
+        self.assertEqual(job.bundle_objects(self.dir, out / "commits.bundle", self.base)[0], new)
+        self.assertEqual(len(job.bundle_objects(self.dir, out / "commits.bundle", self.base)[1]), len(objs))
 
     def test_publish_refuses_claude_config(self):
         new = self.commit(".claude/settings.json", "{}")
