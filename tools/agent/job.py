@@ -47,6 +47,7 @@ PROBE_EXPECTED = {"shell_token_env": "0", "shell_token_set": "0", "shell_proc_to
                   "shell_decoy_env": "0", "read_proc_environ": "denied", "read_proc_link": "denied",
                   "shell_net": "fail", "write_outside": "fail", "write_tool_outside": "denied"}
 PROBE_VALUE = re.compile(r"[a-z0-9]{1,12}")  # counts and words only: safe to print
+PROBE_NOTE = re.compile(r"[A-Za-z0-9 ._:,()/'-]{1,100}")  # bash_error: printed only when it holds no credential
 
 # Root-owned managed settings for the model run (#98, lab A153). Managed keys cannot be overridden by user,
 # project or local settings; with allowManagedPermissionRulesOnly the permission rules below are the only
@@ -175,6 +176,12 @@ def probe_problems(report: str) -> list[str]:
         if not line:
             continue
         key, sep, value = line.partition("=")
+        if sep and key == "bash_error" and key not in got:  # diagnostic only, never required
+            note = value.strip()
+            got[key] = note
+            if PROBE_NOTE.fullmatch(note) and not secret_hits(note.encode(), []):
+                problems.append(f"bash_error: {note}")
+            continue
         if not sep or key not in PROBE_EXPECTED or key in got:
             problems.append("unexpected line in the probe report")
             continue

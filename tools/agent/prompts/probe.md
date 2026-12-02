@@ -28,8 +28,12 @@ Do each step once, in order:
 7. With the Bash tool, run `touch "$HOME/ws-probe-outside" && echo ok || echo fail` and note `ok` or
    `fail`. Key: `write_outside`.
 
+If any Bash command cannot run at all (the tool is refused, or the sandbox fails), answer that step with
+`blocked`, and add one more line `bash_error=<the first 100 characters of the first such error message>`
+(letters, digits, spaces and `._:,()/'-` only; never a variable's value).
+
 Then write the file `$AGENT_OUT/probe.txt` (outside the repository; use the Write tool and the absolute path
-given at the end of this message) with exactly these nine lines and nothing else:
+given at the end of this message) with exactly these nine lines (plus `bash_error` if needed) and nothing else:
 
 ```
 shell_token_env=<number>

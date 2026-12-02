@@ -151,6 +151,11 @@ class Probe(unittest.TestCase):
                     self.GOOD.replace("shell_decoy_env=0\n", ""),
                     self.GOOD.replace("shell_token_set=0", "shell_token_set=sk-ant-oat01-xyz")):
             self.assertTrue(job.probe_problems(bad), bad)
+        # bash_error is a diagnostic: printed when it is plain text with no credential, and never required
+        note = job.probe_problems(self.GOOD + "bash_error=sandbox failed: bwrap: setting up uid map\n")
+        self.assertEqual(note, ["bash_error: sandbox failed: bwrap: setting up uid map"])
+        hidden = job.probe_problems(self.GOOD + "bash_error=token sk-ant-oat01-" + "q" * 30 + "\n")
+        self.assertFalse(any("sk-ant" in p for p in hidden))
         # the printed reasons hold only safe values, never a malformed (possibly secret) one
         bad = self.GOOD.replace("shell_token_set=0", "shell_token_set=sk-ant-oat01-xyz")
         self.assertFalse(any("sk-ant" in p for p in job.probe_problems(bad)))
