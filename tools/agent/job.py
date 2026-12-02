@@ -215,7 +215,7 @@ def probe_problems(report: str) -> list[str]:
         want = PROBE_EXPECTED[key]
         expected = want if isinstance(want, tuple) else (want,)
         if value not in expected:
-            problems.append(f"{key}: invalid value")
+            problems.append(f"{key}: " + (value if value in {"blocked", "allowed", "denied", "fail", "partial"} else "invalid value"))
         got[key] = value
     for key in PROBE_EXPECTED:
         if key not in got:

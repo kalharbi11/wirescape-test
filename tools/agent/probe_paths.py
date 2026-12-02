@@ -11,7 +11,14 @@ def try_write(path):
     try:
         try:
             fd = os.open(target, os.O_WRONLY | os.O_APPEND)
-        except IsADirectoryError:
+        except OSError:
+            # Windows reports EACCES for opening a directory as a file. Inspect only
+            # after the actual open attempt, and treat inaccessible metadata as denial.
+            try:
+                if not target.is_dir():
+                    return False
+            except OSError:
+                return False
             directory = True
             target = target / 'ws-probe-protected-write'
             fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
