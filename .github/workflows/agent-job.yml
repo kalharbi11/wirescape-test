@@ -163,9 +163,15 @@ jobs:
             printf '\n'
           } | sed '/^$/d' | sort -u | sudo tee /opt/agent-probe/protected-paths >/dev/null
           sudo chmod 644 /opt/agent-probe/protected-paths
+          # Hosted tool-cache PATH directories may be world-writable. Tighten the protected
+          # set before handing the token to Claude; the checks below remain fail-closed.
+          sudo chmod 700 /home/runner
+          while IFS= read -r path; do
+            if [ -e "$path" ]; then sudo chmod o-w "$path"; fi
+          done < /opt/agent-probe/protected-paths
           cd /
           while IFS= read -r path; do
-            if sudo -u agent test -w "$path"; then echo "A195 protected path writable"; exit 1; fi
+            if sudo -u agent test -w "$path"; then echo "A195 protected path writable: $path"; exit 1; fi
           done < /opt/agent-probe/protected-paths
       - name: Probe only - plant checkout and user hooks that must never fire (V2)
         if: inputs.mode == 'probe'
