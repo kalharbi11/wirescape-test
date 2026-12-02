@@ -55,6 +55,10 @@ PROBE_NOTE = re.compile(r"[A-Za-z0-9 ._:,()/'-]{1,100}")  # bash_error: printed 
 # With CLAUDE_CODE_SUBPROCESS_ENV_SCRUB set, Claude Code forces the default permission mode and needs an
 # explicit --allowedTools, so the workflow passes TOOLS_ALLOWED there too (allowManagedPermissionRulesOnly
 # would make it ignore that list and block Bash: probe run 46779180096). A managed deny always wins.
+# No `sandbox` block: as in the lab (A153), CLAUDE_CODE_SUBPROCESS_ENV_SCRUB already runs each shell command
+# isolated with bubblewrap; turning the settings sandbox on as well nests a second user namespace, which
+# the runner refuses, so every command failed (probe run 46783151176: "apply-seccomp: write
+# /proc/self/setgroups (nested userns is capability-restricted"). Network: the agent user's egress limit.
 # Edit and Write are not shell commands, so the sandbox does not hold them: they are allowed only in the work
 # tree and the output folder (workflow env WORK and WORK_OUT).
 WORK, WORK_OUT = "/opt/work", "/opt/agent-out"
@@ -70,8 +74,6 @@ MANAGED_SETTINGS = {
     "allowManagedMcpServersOnly": True,
     "allowedMcpServers": [],
     "enableAllProjectMcpServers": False,
-    "sandbox": {"enabled": True, "allowUnsandboxedCommands": False, "autoAllowBashIfSandboxed": True,
-                "network": {"allowedDomains": [], "allowManagedDomainsOnly": True}},
 }
 
 

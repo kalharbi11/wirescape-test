@@ -104,9 +104,7 @@ class Settings(unittest.TestCase):
                     "allowManagedMcpServersOnly"):
             self.assertIs(s[key], True, key)
         self.assertEqual(s["allowedMcpServers"], [])
-        self.assertEqual(s["sandbox"]["enabled"], True)
-        self.assertIs(s["sandbox"]["allowUnsandboxedCommands"], False)
-        self.assertEqual(s["sandbox"]["network"]["allowedDomains"], [])
+        self.assertNotIn("sandbox", s)  # the env scrub isolates shells; a second sandbox layer nests and fails
         self.assertNotIn("Bash(*)", s["permissions"]["allow"])
         # Edit and Write run outside the shell sandbox: only the work tree and the output folder
         self.assertFalse({"Edit", "Write"} & set(s["permissions"]["allow"]))

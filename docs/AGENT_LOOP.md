@@ -62,12 +62,14 @@ tick exits non-zero. A merge refused as not mergeable, moved or invalid (405, 40
   2. `stage` fetches the lab at the tree's `LAB_PIN` (only a commit on lab `main`) and its native
      dependency sources (lab `git_deps.py`), so local T0 builds offline.
   3. Claude Code runs as an unprivileged `agent` user (no sudo) with `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`,
-     so every shell command runs in bubblewrap with no network and without the token.
+     so every shell command runs isolated in bubblewrap (its own PID namespace) without the token, as in the
+     lab. The settings sandbox stays off: on top of the scrub it nests a user namespace that the runner
+     refuses, and every shell command fails.
   4. Root-owned `/etc/claude-code/managed-settings.json` (`job.py managed-settings`) holds every permission
      deny rule, and the workflow names the same allowed tools on the command line (the env scrub requires
      it): no web tools, no `git push`/`gh`/`curl`/`wget`, no
      `Read(//proc/**)`, Edit and Write only under `/opt/work` and `/opt/agent-out`; no hooks and no MCP
-     servers from anywhere; sandbox on, no unsandboxed retry.
+     servers from anywhere.
      `--setting-sources ""` loads no user, project or local settings.
   5. The `agent` user's traffic is limited to Anthropic's API ranges (iptables owner match); a preflight
      fails the job if the API is unreachable or github.com, PyPI, a raw IP or outside DNS answer. Known

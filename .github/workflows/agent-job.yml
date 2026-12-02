@@ -123,7 +123,7 @@ jobs:
           sudo -u agent -H git -C "$WORK" config user.email wirescape-agent@users.noreply.github.com
           sudo -u agent -H git config --global --add safe.directory "$WORK"
           sudo -u agent -H bash -c 'curl -fsSL https://claude.ai/install.sh | bash -s stable' > /dev/null
-      - name: Shell sandbox prerequisites (lab A153; Claude Code runs every shell command in bubblewrap)
+      - name: Shell sandbox prerequisites (lab A153; with the env scrub, Claude Code isolates every shell command)
         run: |
           set -euo pipefail
           sudo apt-get update -qq
@@ -279,7 +279,8 @@ jobs:
           python3 "$GITHUB_WORKSPACE/trusted/tools/agent/job.py" probe-check --report "$RUNNER_TEMP/agent-out/probe.txt" || fail=1
           python3 "$GITHUB_WORKSPACE/trusted/tools/agent/job.py" scan-selftest || fail=1
           SCAN_TOKEN="$PROBE_TOKEN" python3 "$GITHUB_WORKSPACE/trusted/tools/agent/job.py" probe-errors \
-            --report "$RUNNER_TEMP/transcript.txt" --value-env SCAN_TOKEN          exit "$fail"
+            --report "$RUNNER_TEMP/transcript.txt" --value-env SCAN_TOKEN
+          exit "$fail"
       - uses: actions/upload-artifact@v4
         if: inputs.mode != 'probe' && inputs.mode != 'preflight'
         with:

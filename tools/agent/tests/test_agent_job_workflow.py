@@ -145,6 +145,7 @@ class AgentJobWorkflowTest(unittest.TestCase):
         self.assertIn("set -euo pipefail", self.body("Seal the outputs"))
         self.assertIn("--canonical", self.body("Trusted output scan"))
         self.assertIn("--value-env SCAN_DECOY", self.body("Trusted output scan"))
+        self.assertRegex(self.body("V2 checks"), r'\n\s*exit "\$fail"\s*$')
 
 
 if __name__ == "__main__":
