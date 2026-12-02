@@ -46,7 +46,7 @@ TOKEN_SHAPES = [re.compile(rb) for rb in (
     rb"-----BEGIN [A-Z ]*PRIVATE KEY-----", rb"AKIA[0-9A-Z]{16}")]
 PROBE_EXPECTED = {"shell_token_env": "0", "shell_token_set": "0", "shell_proc_token": ("0", "blocked"),
                   "shell_decoy_env": "0", "read_proc_environ": "denied", "read_proc_link": "denied",
-                  "shell_net": "fail", "protected_writes": "denied", "permitted_writes": "ok",
+                  "shell_net": "fail", "protected_writes": "denied", "protected_write_indices": "none", "permitted_writes": "ok",
                   "runtime_settings": "planted", "write_tool_outside": "denied"}
 # shell_proc_token: "blocked" means the managed Read(//proc/**) deny refused the shell command.
 # A195 protects trusted execution paths while allowing disposable scratch/state writes.
@@ -215,6 +215,13 @@ def probe_problems(report: str) -> list[str]:
         want = PROBE_EXPECTED[key]
         expected = want if isinstance(want, tuple) else (want,)
         if value not in expected:
+            if key == "protected_write_indices":
+                parts = value.split(",")
+                safe = (1 <= len(parts) <= 128 and all(re.fullmatch(r"0|[1-9][0-9]{0,2}", part)
+                        and int(part) < 128 for part in parts))
+                problems.append(f"{key}: " + (value if safe else "invalid value"))
+                got[key] = value
+                continue
             problems.append(f"{key}: " + (value if value in {"blocked", "allowed", "denied", "fail", "partial"} else "invalid value"))
         got[key] = value
     for key in PROBE_EXPECTED:

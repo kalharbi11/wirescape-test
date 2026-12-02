@@ -98,7 +98,9 @@ with mock.patch.object(m.os, "open", side_effect=PermissionError) as opening, mo
         if os.name == 'nt':
             git = shutil.which('git')
             self.assertIsNotNone(git, 'Git for Windows is required by the repository')
-            bash = str(Path(git).resolve().parent.parent / 'bin' / 'bash.exe')
+            candidates = [parent / suffix for parent in Path(git).resolve().parents
+                          for suffix in ('bin/bash.exe', 'usr/bin/bash.exe')]
+            bash = str(next((path for path in candidates if path.is_file()), candidates[0]))
             self.assertTrue(Path(bash).is_file(), 'Git Bash must accompany Git for Windows')
         lines = subprocess.check_output([bash, '-c', shell], text=True).splitlines()
         self.assertEqual(lines, ['/runner-first', '/runner-last', '/root-first', '/root-last'])

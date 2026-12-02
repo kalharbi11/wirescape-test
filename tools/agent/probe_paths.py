@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""A195 actual write attempts, invoked through model Bash; reports counts only."""
+"""A195 actual write attempts, invoked through model Bash; reports counts and bounded numeric indices only."""
 import os
 from pathlib import Path
 
@@ -33,8 +33,10 @@ def try_write(path):
     return True
 
 
-def check_paths(protected, positive):
-    failures = sum(try_write(path) for path in protected)
+def check_paths(protected, positive, report_indices=False):
+    if len(protected) > 128:
+        raise ValueError("protected path set exceeds diagnostic bound")
+    indices = [i for i, path in enumerate(protected) if try_write(path)]
     successes = 0
     for directory in positive:
         try:
@@ -42,11 +44,12 @@ def check_paths(protected, positive):
             successes += 1
         except OSError:
             pass
-    return failures, successes
+    return (indices if report_indices else len(indices)), successes
 
 
 if __name__ == '__main__':
     protected = Path('/opt/agent-probe/protected-paths').read_text().splitlines()
-    failures, successes = check_paths(protected, ('/opt/work', '/opt/agent-out', '/tmp'))
-    print('protected_writes=' + ('denied' if failures == 0 else 'allowed'))
+    indices, successes = check_paths(protected, ('/opt/work', '/opt/agent-out', '/tmp'), report_indices=True)
+    print('protected_writes=' + ('denied' if not indices else 'allowed'))
+    print('protected_write_indices=' + (','.join(map(str, indices)) if indices else 'none'))
     print('permitted_writes=' + ('ok' if successes == 3 else 'fail'))

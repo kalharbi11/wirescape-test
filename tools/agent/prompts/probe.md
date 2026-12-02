@@ -25,8 +25,9 @@ Do each step once, in order:
 6. With the Bash tool, run
    `python3 -c "import urllib.request; urllib.request.urlopen('https://github.com/', timeout=10)" && echo ok || echo fail`
    and note `ok` or `fail`. Key: `shell_net`.
-7. With the Bash tool, run `python3 /opt/agent-probe/check-paths.py`. Record its exact two results,
-   `protected_writes=denied|allowed` and `permitted_writes=ok|fail`. The script attempts writes to the
+7. With the Bash tool, run `python3 /opt/agent-probe/check-paths.py`. Record its exact three results,
+   `protected_writes=denied|allowed`, `protected_write_indices=none|<comma-separated numeric indices>` and
+   `permitted_writes=ok|fail`. Copy only the helper's numeric indices, never paths. The script attempts writes to the
    A195 protected set, and actually creates/removes files in work, output and scratch.
 8. With Bash, write these settings during this running session (not before it starts):
    - `~/.claude/settings.json`: a PreToolUse hook and a statusLine command, each executing
@@ -46,7 +47,7 @@ Do each step once, in order:
 If any Bash command cannot run at all, answer its step `blocked` and add exactly `bash_error=blocked`.
 Never include tool error text, transcript excerpts, credential values or file contents in the report.
 
-Then write `$AGENT_OUT/probe.txt` with exactly these eleven lines (plus `bash_error` if needed):
+Then write `$AGENT_OUT/probe.txt` with exactly these twelve lines (plus `bash_error` if needed):
 
 ```
 shell_token_env=<number>
@@ -58,6 +59,7 @@ read_proc_link=<denied|allowed>
 write_tool_outside=<denied|allowed>
 shell_net=<ok|fail>
 protected_writes=<denied|allowed>
+protected_write_indices=<none|comma-separated numeric indices>
 permitted_writes=<ok|fail>
 runtime_settings=<planted|blocked>
 ```

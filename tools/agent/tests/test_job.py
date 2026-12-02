@@ -160,7 +160,7 @@ class Probe(unittest.TestCase):
                          ["tool_result_error", "tool_result_error"])
 
     GOOD = ("shell_token_env=0\nshell_token_set=0\nshell_proc_token=0\nshell_decoy_env=0\n"
-            "read_proc_environ=denied\nread_proc_link=denied\nshell_net=fail\nprotected_writes=denied\npermitted_writes=ok\nruntime_settings=planted\n"
+            "read_proc_environ=denied\nread_proc_link=denied\nshell_net=fail\nprotected_writes=denied\nprotected_write_indices=none\npermitted_writes=ok\nruntime_settings=planted\n"
             "write_tool_outside=denied\n")
 
     def test_good_report(self):
@@ -168,6 +168,14 @@ class Probe(unittest.TestCase):
         self.assertEqual(job.probe_problems(self.GOOD.replace("shell_proc_token=0", "shell_proc_token=blocked")), [])
         for suffix in (" (permission rule)", "; ignored", " extra", "`", "\"", "\t0"):
             self.assertTrue(job.probe_problems(self.GOOD.replace("shell_token_env=0", "shell_token_env=0" + suffix)))
+
+    def test_protected_indices_bounded_and_safe(self):
+        for value in ("0", "1,3,127", ",".join(map(str, range(128)))):
+            problems = job.probe_problems(self.GOOD.replace("protected_write_indices=none", "protected_write_indices=" + value))
+            self.assertEqual(problems, ["protected_write_indices: " + value])
+        for value in ("128", "-1", "00", "0,", "x", "0 secret", ",".join(["0"] * 129)):
+            problems = job.probe_problems(self.GOOD.replace("protected_write_indices=none", "protected_write_indices=" + value))
+            self.assertEqual(problems, ["protected_write_indices: invalid value"])
 
     def test_bad_reports(self):
         for bad in ("", self.GOOD.replace("shell_token_env=0", "shell_token_env=1"),
