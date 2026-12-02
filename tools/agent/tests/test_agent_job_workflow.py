@@ -191,7 +191,7 @@ class A197Test(WorkflowBase):
         step = self.body("A195 protected paths")
         self.assertIn("install -d -o root -g root -m 755 /opt/agent-probe", step)
         self.assertNotIn("sort -u", step)
-        self.assertRegex(step, r"install -o root -g root -m 644 \S*protected-paths /opt/agent-probe/protected-paths")
+        self.assertRegex(step, r'install -o root -g root -m 644 "?\S*protected-paths"? /opt/agent-probe/protected-paths')
         self.assertIn("IFS=$'\\t' read -r index category path", step)
         self.assertIn("--root-path", step)
         # the logs name an index and a category, never the path
@@ -239,13 +239,16 @@ class A197Test(WorkflowBase):
         self.assertIn("if [ \"$MODE\" = probe ]", model)
         self.assertIn('sudo -u agent -H python3 /opt/agent-probe/plant-runtime.py --ready "$WORK_OUT/ws-probe-ready" --home /home/agent', model)
         self.assertLess(model.index("plant-runtime.py"), model.index("exec claude") if "exec claude" in model else model.index("claude -p"))
-        self.assertIn("protect.py attest-planted", model)
+        self.assertRegex(model, r'protect\.py"? attest-planted')
         self.assertIn("--out /opt/agent-probe/planted", model)
+        # a planter still waiting for a ready file is stopped, never waited on (kill -0 cannot signal root's sudo)
+        self.assertIn("sudo pkill -KILL -f '[/]opt/agent-probe/plant-runtime.py'", model)
+        self.assertLess(model.index("sudo pkill -KILL -f '[/]opt/agent-probe/plant-runtime.py'"), model.index('wait "$planter"'))
         self.assertIn("sudo", model[model.index("attest-planted") - 80:model.index("attest-planted")])
 
     def test_probe_prompt_and_v2_checks_use_trusted_evidence(self):
         probe = self.body("V2 checks")
-        self.assertIn("protect.py results", probe)
+        self.assertRegex(probe, r'protect\.py"? results')
         self.assertIn("/opt/agent-probe/result-plain", probe)
         self.assertIn("/opt/agent-probe/result-sandbox", probe)
         self.assertIn("sudo test -f /opt/agent-probe/planted", probe)

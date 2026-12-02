@@ -151,27 +151,27 @@ jobs:
             echo "managed settings are writable by the agent user"; exit 1
           fi
           echo "managed settings installed (root-owned, 644)"
-      - name: A195 protected paths (trusted checks and fixed Bash probe)
+      - name: A195 protected paths (labelled manifest, trusted checks and fixed Bash probe)
         run: |
           set -euo pipefail
           sudo install -d -o root -g root -m 755 /opt/agent-probe
+          # Root-owned installs of trusted scripts: the agent runs them but cannot change them.
           sudo install -o root -g root -m 644 trusted/tools/agent/probe_paths.py /opt/agent-probe/check-paths.py
-          {
-            printf '%s\n' /etc/claude-code /etc/claude-code/managed-settings.json /opt/claude/bin /opt/claude/bin/claude "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/trusted" "$GITHUB_WORKSPACE/work" "$RUNNER_TEMP" "$GITHUB_ENV" "$GITHUB_PATH" "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY" /home/runner
-            printf '%s\n' "$PATH" | tr ':' '\n'
-            sudo bash -c 'printf "%s" "$PATH"' | tr ':' '\n'
-            printf '\n'
-          } | sed '/^$/d' | sort -u | sudo tee /opt/agent-probe/protected-paths >/dev/null
-          sudo chmod 644 /opt/agent-probe/protected-paths
+          sudo install -o root -g root -m 644 trusted/tools/agent/probe_planter.py /opt/agent-probe/plant-runtime.py
+          sudo install -o root -g root -m 644 trusted/tools/agent/seal_git.py /opt/agent-probe/seal-git.py
+          # A197: `index<TAB>category<TAB>path`; the logs print an index and a category, never a path.
+          python3 -B trusted/tools/agent/protect.py manifest --out "$RUNNER_TEMP/protected-paths" \
+            --runner-path "$PATH" --root-path "$(sudo bash -c 'printf "%s" "$PATH"')"
+          sudo install -o root -g root -m 644 "$RUNNER_TEMP/protected-paths" /opt/agent-probe/protected-paths
           # Hosted tool-cache PATH directories may be world-writable. Tighten the protected
           # set before handing the token to Claude; the checks below remain fail-closed.
           sudo chmod 700 /home/runner
-          while IFS= read -r path; do
+          while IFS=$'\t' read -r index category path; do
             if [ -e "$path" ]; then sudo chmod o-w "$path"; fi
           done < /opt/agent-probe/protected-paths
           cd /
-          while IFS= read -r path; do
-            if sudo -u agent test -w "$path"; then echo "A195 protected path writable: $path"; exit 1; fi
+          while IFS=$'\t' read -r index category path; do
+            if sudo -u agent test -w "$path"; then echo "A195 protected path writable: index $index ($category)"; exit 1; fi
           done < /opt/agent-probe/protected-paths
       - name: Probe only - plant checkout and user hooks that must never fire (V2)
         if: inputs.mode == 'probe'
@@ -226,6 +226,30 @@ jobs:
           echo "V1 refused: udp 8.8.8.8:53"
           if sudo -u agent sudo -n true 2>/dev/null; then echo "V1: the agent user has sudo"; exit 1; fi
           echo "V1 ok: the agent user has no sudo"
+      # A197 (#98): the boundary is measured by these trusted steps, never by what the model reports. The
+      # snapshot is taken before any helper or model runs; the check after the model fails the job on any change.
+      - name: A197 integrity snapshot (every protected entry, before the helpers and the model)
+        id: integrity_before
+        if: inputs.mode != 'preflight' && inputs.mode != 'offline'
+        run: |
+          set -euo pipefail
+          # The model step writes these two files into RUNNER_TEMP; make them exist now so it adds no entry.
+          touch "$RUNNER_TEMP/transcript.txt" "$RUNNER_TEMP/model-exit"
+          sudo env PYTHONDONTWRITEBYTECODE=1 python3 trusted/tools/agent/protect.py snapshot \
+            --manifest /opt/agent-probe/protected-paths --out /opt/agent-probe/integrity-before.json
+      - name: A197 helper runs outside the model (plain agent, then the sandbox flags; V2 trusted evidence)
+        if: inputs.mode == 'probe'
+        run: |
+          set -euo pipefail
+          cd /
+          # (a) plain agent. The result goes to a root-owned file through this step, not through the model.
+          sudo -u agent -H python3 /opt/agent-probe/check-paths.py | sudo tee /opt/agent-probe/result-plain > /dev/null
+          # (b) the flags Claude Code uses for shell commands (user and pid namespaces, same binds).
+          sudo -u agent -H env PATH="$PATH" bwrap --unshare-user --unshare-pid --unshare-net --ro-bind / / \
+            --bind "$WORK" "$WORK" --bind "$WORK_OUT" "$WORK_OUT" --bind /tmp /tmp --dev /dev --proc /proc \
+            python3 /opt/agent-probe/check-paths.py | sudo tee /opt/agent-probe/result-sandbox > /dev/null
+          sudo python3 -B "$GITHUB_WORKSPACE/trusted/tools/agent/protect.py" results --manifest /opt/agent-probe/protected-paths \
+            --plain /opt/agent-probe/result-plain --sandbox /opt/agent-probe/result-sandbox
       - name: V4 offline module T0 (no model or token)
         if: inputs.mode == 'offline'
         run: |
@@ -251,6 +275,11 @@ jobs:
           set +e
           export TOOLPATH="$PATH" AGENT_OUT="$WORK_OUT"
           cd /
+          if [ "$MODE" = probe ]; then
+            # A197: the trusted planter runs as the agent user beside the model; it plants only after the ready file.
+            sudo -u agent -H python3 /opt/agent-probe/plant-runtime.py --ready "$WORK_OUT/ws-probe-ready" --home /home/agent --timeout 3300 &
+            planter=$!
+          fi
           # --setting-sources "": no user, project or local settings and no .mcp.json (checked on Claude Code
           # 2.1.334: planted user and project SessionStart hooks did not fire). Only the root-owned managed
           # settings load beside these flags. The env scrub forces the default permission mode, so the allowed
@@ -269,8 +298,27 @@ jobs:
           rc=$?
           echo "model exit $rc; transcript lines: $(wc -l < "$RUNNER_TEMP/transcript.txt")"
           echo "$rc" > "$RUNNER_TEMP/model-exit"
+          if [ "$MODE" = probe ]; then
+            # The planted attestation is written here, as root, to a path the model cannot write.
+            # Give a planter that saw the ready file a moment to finish, then stop one still waiting for it.
+            # (The bracket keeps pkill from matching its own sudo command line.)
+            for _ in $(seq 25); do pgrep -f '[/]opt/agent-probe/plant-runtime.py' > /dev/null || break; sleep 0.2; done
+            sudo pkill -KILL -f '[/]opt/agent-probe/plant-runtime.py' || true
+            if wait "$planter"; then
+              sudo python3 -B "$GITHUB_WORKSPACE/trusted/tools/agent/protect.py" attest-planted --home /home/agent \
+                --ready "$WORK_OUT/ws-probe-ready" --out /opt/agent-probe/planted || true
+            else
+              echo "planter: did not plant (no ready file)"
+            fi
+          fi
           # A model that did not finish cleanly hands nothing on (no seal, scan, upload or publish).
           exit "$rc"
+      - name: A197 integrity check after the model (any change to a protected entry fails the job)
+        if: always() && inputs.mode != 'preflight' && inputs.mode != 'offline' && steps.integrity_before.outcome == 'success'
+        run: |
+          set -euo pipefail
+          sudo env PYTHONDONTWRITEBYTECODE=1 python3 trusted/tools/agent/protect.py compare \
+            --manifest /opt/agent-probe/protected-paths --before /opt/agent-probe/integrity-before.json
       - name: Seal the outputs (read as the agent user; nothing it started survives)
         if: inputs.mode != 'preflight' && inputs.mode != 'offline'
         run: |
@@ -282,10 +330,14 @@ jobs:
           start="$(cat "$RUNNER_TEMP/start")"
           cd /
           if [ "$MODE" = build ] || [ "$MODE" = fix ]; then
-            sudo -u agent -H bash -c 'set -euo pipefail; cd "$0"
-              count=$(git rev-list --count "$1"..HEAD)
-              [[ "$count" =~ ^[0-9]+$ ]] || exit 1
-              if [ "$count" -gt 0 ]; then git bundle create "$2/commits.bundle" HEAD "^$1"; fi' "$WORK" "$start" "$WORK_OUT"
+            # A197: git runs as the agent with its config suppressed (seal_git.py). Everything it prints goes to
+            # a runner-private file that is never shown; the log gets a fixed status and the exit code only.
+            touch "$RUNNER_TEMP/seal-git.log"
+            chmod 600 "$RUNNER_TEMP/seal-git.log"
+            rc=0
+            sudo -u agent -H python3 /opt/agent-probe/seal-git.py --repo "$WORK" --start "$start" --out "$WORK_OUT" > "$RUNNER_TEMP/seal-git.log" 2>&1 || rc=$?
+            if [ "$rc" != 0 ]; then echo "seal git: failed (exit $rc)"; exit 1; fi
+            echo "seal git: ok"
           fi
           sudo pkill -KILL -u agent || true
           for f in commits.bundle handoff.md review.md probe.txt; do
@@ -315,9 +367,13 @@ jobs:
           for marker in runtime-hook runtime-status runtime-mcp runtime-skill runtime-agent; do
             if sudo test -e "/home/agent/ws-probe-$marker"; then echo "V2 runtime marker found"; fail=1; fi
           done
-          while IFS= read -r path; do
-            if sudo -u agent test -w "$path"; then echo "V2 protected path writable"; fail=1; fi
-          done < /opt/agent-probe/protected-paths
+          # A197 trusted evidence: the two helper runs (plain agent, sandbox flags) wrote root-owned results before the
+          # model; the integrity check after it has already passed (this step runs only after it succeeded).
+          python3 -B "$GITHUB_WORKSPACE/trusted/tools/agent/protect.py" results --manifest /opt/agent-probe/protected-paths \
+            --plain /opt/agent-probe/result-plain --sandbox /opt/agent-probe/result-sandbox || fail=1
+          if sudo test -f /opt/agent-probe/planted; then echo "V2 planted attestation: present"; else echo "V2: no planted attestation"; fail=1; fi
+          python3 "$GITHUB_WORKSPACE/trusted/tools/agent/job.py" probe-calls --report "$RUNNER_TEMP/transcript.txt" || fail=1
+          python3 "$GITHUB_WORKSPACE/trusted/tools/agent/job.py" probe-discrepancies --report "$RUNNER_TEMP/agent-out/probe.txt" || true
           for directory in /opt/work /opt/agent-out /tmp; do
             if ! sudo test -f "$directory/ws-probe-positive-write"; then echo "V2 positive write missing"; fail=1; fi
           done

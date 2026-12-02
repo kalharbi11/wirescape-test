@@ -38,7 +38,7 @@ class SealGit(unittest.TestCase):
 
     def run_script(self, env=None):
         e = {**os.environ, **(env or {})}
-        return subprocess.run([sys.executable, str(SCRIPT), "--repo", str(self.repo), "--start", self.start,
+        return subprocess.run([sys.executable, str(SCRIPT), "--repo", str(self.repo), "--start=" + self.start,
                                "--out", str(self.out)], capture_output=True, text=True, env=e)
 
     def test_command_and_environment_suppress_agent_config(self):

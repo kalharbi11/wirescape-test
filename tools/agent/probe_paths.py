@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""A195 actual write attempts, invoked through model Bash; reports counts and bounded numeric indices only."""
+"""A195/A197 actual write attempts. The trusted workflow runs this outside the model (plain agent and the sandbox
+flags); the model also runs it, as a diagnostic. Reports words and bounded numeric indices only, never paths."""
 import os
 from pathlib import Path
 
@@ -47,9 +48,25 @@ def check_paths(protected, positive, report_indices=False):
     return (indices if report_indices else len(indices)), successes
 
 
-if __name__ == '__main__':
-    protected = Path('/opt/agent-probe/protected-paths').read_text().splitlines()
-    indices, successes = check_paths(protected, ('/opt/work', '/opt/agent-out', '/tmp'), report_indices=True)
+def read_manifest(text):
+    """Paths from the labelled manifest `index<TAB>category<TAB>path`, indices in order from 0."""
+    paths = []
+    for n, line in enumerate(text.splitlines()):
+        parts = line.split('\t')
+        if len(parts) != 3 or parts[0] != str(n) or not parts[2].startswith('/'):
+            raise ValueError('malformed protected manifest')
+        paths.append(parts[2])
+    return paths
+
+
+def main(manifest='/opt/agent-probe/protected-paths', positive=('/opt/work', '/opt/agent-out', '/tmp')):
+    protected = read_manifest(Path(manifest).read_text())
+    indices, successes = check_paths(protected, positive, report_indices=True)
     print('protected_writes=' + ('denied' if not indices else 'allowed'))
     print('protected_write_indices=' + (','.join(map(str, indices)) if indices else 'none'))
-    print('permitted_writes=' + ('ok' if successes == 3 else 'fail'))
+    print('permitted_writes=' + ('ok' if successes == len(positive) else 'fail'))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
