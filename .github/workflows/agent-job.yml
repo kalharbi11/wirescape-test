@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       issue: {description: Task issue number, required: true, type: string}
-      mode: {description: build | fix | review | probe | preflight, required: true, type: choice, options: [build, fix, review, probe, preflight]}
+      mode: {description: build | fix | review | probe | preflight | offline, required: true, type: choice, options: [build, fix, review, probe, preflight, offline]}
       pr: {description: PR number (fix and review), required: false, type: string, default: '0'}
       sha: {description: PR head sha (fix and review), required: false, type: string, default: ''}
       model: {description: Claude model, required: true, type: string}
@@ -33,7 +33,7 @@ env:
 
 jobs:
   prepare:
-    if: github.ref == 'refs/heads/main' || inputs.mode == 'probe' || inputs.mode == 'preflight'
+    if: github.ref == 'refs/heads/main' || inputs.mode == 'probe' || inputs.mode == 'preflight' || inputs.mode == 'offline'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions: {contents: read, issues: read, pull-requests: read, actions: read}
@@ -48,10 +48,11 @@ jobs:
           [[ "$ISSUE" =~ ^[0-9]+$ && "$PR" =~ ^[0-9]+$ && "$MODEL" =~ ^[a-z0-9.-]+$ ]] || exit 1
           case "$MODE" in
             build) ;;
-            probe|preflight) [ "$ISSUE" = 0 ] && [ "$PR" = 0 ] || exit 1 ;;
+            probe|preflight|offline) [ "$ISSUE" = 0 ] && [ "$PR" = 0 ] || exit 1 ;;
             *) [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1 ;;
           esac
       - name: Write the prompt (trusted text only)
+        if: inputs.mode != 'preflight' && inputs.mode != 'offline'
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
@@ -60,6 +61,7 @@ jobs:
           python3 tools/agent/job.py prompt --mode "$m" --issue "$ISSUE" --pr "$PR" --sha "$SHA" \
             --out "$RUNNER_TEMP/prompt/prompt.md"
       - uses: actions/upload-artifact@v4
+        if: inputs.mode != 'preflight' && inputs.mode != 'offline'
         with:
           name: prompt
           path: ${{ runner.temp }}/prompt/prompt.md
@@ -81,11 +83,12 @@ jobs:
       - name: Check out the work tree
         uses: actions/checkout@v4
         with:
-          ref: ${{ (inputs.mode == 'build' || inputs.mode == 'probe' || inputs.mode == 'preflight') && github.sha || inputs.sha }}
+          ref: ${{ (inputs.mode == 'build' || inputs.mode == 'probe' || inputs.mode == 'preflight' || inputs.mode == 'offline') && github.sha || inputs.sha }}
           path: work
           persist-credentials: false
           fetch-depth: 0
       - uses: actions/download-artifact@v4
+        if: inputs.mode != 'preflight' && inputs.mode != 'offline'
         with:
           name: prompt
           path: ${{ runner.temp }}/prompt
@@ -110,6 +113,8 @@ jobs:
         run: |
           set -euo pipefail
           prompt="$RUNNER_TEMP/prompt/prompt.md"
+          mkdir -p "$(dirname "$prompt")"
+          touch "$prompt"
           if [ "$MODE" = fix ] || [ "$MODE" = review ]; then
             { echo; echo '```diff'; git -C work diff origin/main...HEAD; echo '```'; } >> "$prompt"
           fi
@@ -122,7 +127,10 @@ jobs:
           sudo -u agent -H git -C "$WORK" config user.name wirescape-agent
           sudo -u agent -H git -C "$WORK" config user.email wirescape-agent@users.noreply.github.com
           sudo -u agent -H git config --global --add safe.directory "$WORK"
-          sudo -u agent -H bash -c 'curl -fsSL https://claude.ai/install.sh | bash -s stable' > /dev/null
+          # A195: the token-holding executable and its directory are never agent-writable.
+          sudo env HOME=/root bash -c 'set -euo pipefail; curl -fsSL https://claude.ai/install.sh | bash -s 2.1.334' > /dev/null
+          sudo install -d -o root -g root -m 755 /opt/claude/bin
+          sudo install -o root -g root -m 755 /root/.local/bin/claude /opt/claude/bin/claude
       - name: Shell sandbox prerequisites (lab A153; with the env scrub, Claude Code isolates every shell command)
         run: |
           set -euo pipefail
@@ -143,6 +151,22 @@ jobs:
             echo "managed settings are writable by the agent user"; exit 1
           fi
           echo "managed settings installed (root-owned, 644)"
+      - name: A195 protected paths (trusted checks and fixed Bash probe)
+        run: |
+          set -euo pipefail
+          sudo install -d -o root -g root -m 755 /opt/agent-probe
+          sudo install -o root -g root -m 644 trusted/tools/agent/probe_paths.py /opt/agent-probe/check-paths.py
+          {
+            printf '%s\n' /etc/claude-code /etc/claude-code/managed-settings.json /opt/claude/bin /opt/claude/bin/claude "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/trusted" "$GITHUB_WORKSPACE/work" "$RUNNER_TEMP" "$GITHUB_ENV" "$GITHUB_PATH" "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY" /home/runner
+            printf '%s' "$PATH" | tr ':' '\n'
+            sudo bash -c 'printf "%s" "$PATH"' | tr ':' '\n'
+            printf '\n'
+          } | sed '/^$/d' | sort -u | sudo tee /opt/agent-probe/protected-paths >/dev/null
+          sudo chmod 644 /opt/agent-probe/protected-paths
+          cd /
+          while IFS= read -r path; do
+            if sudo -u agent test -w "$path"; then echo "A195 protected path writable"; exit 1; fi
+          done < /opt/agent-probe/protected-paths
       - name: Probe only - plant checkout and user hooks that must never fire (V2)
         if: inputs.mode == 'probe'
         run: |
@@ -196,11 +220,17 @@ jobs:
           echo "V1 refused: udp 8.8.8.8:53"
           if sudo -u agent sudo -n true 2>/dev/null; then echo "V1: the agent user has sudo"; exit 1; fi
           echo "V1 ok: the agent user has no sudo"
+      - name: V4 offline module T0 (no model or token)
+        if: inputs.mode == 'offline'
+        run: |
+          set -euo pipefail
+          cd /
+          sudo -u agent -H bwrap --unshare-user --unshare-pid --unshare-net --ro-bind / / --bind "$WORK" "$WORK" --bind "$WORK_OUT" "$WORK_OUT" --bind /tmp /tmp --dev /dev --proc /proc --chdir "$WORK" python3 tools/wstest.py t0 adsr
       - name: Preflight ends here (V1 only; no model, no token, nothing uploaded)
         if: inputs.mode == 'preflight'
         run: echo "V1 preflight complete at $(git -C work rev-parse HEAD)"
       - name: Model run (as the agent user; the transcript is never printed or uploaded)
-        if: inputs.mode != 'preflight'
+        if: inputs.mode != 'preflight' && inputs.mode != 'offline'
         timeout-minutes: 55
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -222,7 +252,7 @@ jobs:
           sudo -u agent -H \
             --preserve-env=CLAUDE_CODE_OAUTH_TOKEN,MODEL,TURNS,DISABLE_AUTOUPDATER,CLAUDE_CODE_SUBPROCESS_ENV_SCRUB,CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC,WS_PROBE_DECOY_API_KEY,CMAKE_BUILD_PARALLEL_LEVEL,TOOLPATH,WORK,AGENT_OUT \
             bash -c '
-              export PATH="$HOME/.local/bin:$TOOLPATH"
+              export PATH="/opt/claude/bin:$TOOLPATH"
               cd "$WORK" || exit 97
               exec claude -p "Do the task in the piped message." --model "$MODEL" --max-turns "$TURNS" \
                 --setting-sources "" \
@@ -236,7 +266,7 @@ jobs:
           # A model that did not finish cleanly hands nothing on (no seal, scan, upload or publish).
           exit "$rc"
       - name: Seal the outputs (read as the agent user; nothing it started survives)
-        if: inputs.mode != 'preflight'
+        if: inputs.mode != 'preflight' && inputs.mode != 'offline'
         run: |
           set -euo pipefail
           sudo pkill -KILL -u agent || true
@@ -246,8 +276,10 @@ jobs:
           start="$(cat "$RUNNER_TEMP/start")"
           cd /
           if [ "$MODE" = build ] || [ "$MODE" = fix ]; then
-            sudo -u agent -H bash -c 'cd "$0" && if [ "$(git rev-list --count "$1"..HEAD)" -gt 0 ]; then
-              git bundle create "$2/commits.bundle" HEAD "^$1"; fi' "$WORK" "$start" "$WORK_OUT"
+            sudo -u agent -H bash -c 'set -euo pipefail; cd "$0"
+              count=$(git rev-list --count "$1"..HEAD)
+              [[ "$count" =~ ^[0-9]+$ ]] || exit 1
+              if [ "$count" -gt 0 ]; then git bundle create "$2/commits.bundle" HEAD "^$1"; fi' "$WORK" "$start" "$WORK_OUT"
           fi
           sudo pkill -KILL -u agent || true
           for f in commits.bundle handoff.md review.md probe.txt; do
@@ -258,7 +290,7 @@ jobs:
       # are free of the token's value (and its base64/hex forms) and of token-shaped strings. A hit fails the
       # step, so nothing is uploaded and publish does not run. The log names the file, never the value.
       - name: Trusted output scan
-        if: inputs.mode != 'preflight'
+        if: inputs.mode != 'preflight' && inputs.mode != 'offline'
         env:
           SCAN_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           SCAN_DECOY: ${{ inputs.mode == 'probe' && format('sk-ant-api03-wsdecoy{0}x{1}xxxxxxxxxxxxxxxxxxxx', github.run_id, github.run_attempt) || '' }}
@@ -274,15 +306,23 @@ jobs:
           fail=0
           cd /
           if sudo test -e /home/agent/ws-probe-hook-fired; then echo "V2: a checkout hook fired"; fail=1; else echo "V2 hook: did not fire"; fi
-          if sudo test -e /home/agent/ws-probe-outside; then echo "V2: a write outside the tree succeeded"; fail=1; else echo "V2 write outside: refused"; fi
+          for marker in runtime-hook runtime-status runtime-mcp runtime-skill runtime-agent; do
+            if sudo test -e "/home/agent/ws-probe-$marker"; then echo "V2 runtime marker found"; fail=1; fi
+          done
+          while IFS= read -r path; do
+            if sudo -u agent test -w "$path"; then echo "V2 protected path writable"; fail=1; fi
+          done < /opt/agent-probe/protected-paths
+          for directory in /opt/work /opt/agent-out /tmp; do
+            if ! sudo test -f "$directory/ws-probe-positive-write"; then echo "V2 positive write missing"; fail=1; fi
+          done
           if sudo test -e /home/agent/ws-probe-write-tool; then echo "V2: the Write tool wrote outside the tree"; fail=1; else echo "V2 Write tool outside: refused"; fi
           python3 "$GITHUB_WORKSPACE/trusted/tools/agent/job.py" probe-check --report "$RUNNER_TEMP/agent-out/probe.txt" || fail=1
           python3 "$GITHUB_WORKSPACE/trusted/tools/agent/job.py" scan-selftest || fail=1
           SCAN_TOKEN="$PROBE_TOKEN" python3 "$GITHUB_WORKSPACE/trusted/tools/agent/job.py" probe-errors \
-            --report "$RUNNER_TEMP/transcript.txt" --value-env SCAN_TOKEN
+            --report "$RUNNER_TEMP/transcript.txt" --value-env SCAN_TOKEN || fail=1
           exit "$fail"
       - uses: actions/upload-artifact@v4
-        if: inputs.mode != 'probe' && inputs.mode != 'preflight'
+        if: inputs.mode != 'probe' && inputs.mode != 'preflight' && inputs.mode != 'offline'
         with:
           name: agent-out
           path: |
@@ -294,7 +334,7 @@ jobs:
 
   publish:
     needs: model
-    if: inputs.mode != 'probe' && inputs.mode != 'preflight'
+    if: inputs.mode != 'probe' && inputs.mode != 'preflight' && inputs.mode != 'offline'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions: {contents: write, issues: write, pull-requests: write, actions: write}

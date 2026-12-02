@@ -60,6 +60,9 @@ class AgentJobWorkflowTest(unittest.TestCase):
         # Every script the runner user runs comes from trusted/, never from the work tree (the PR head).
         before = self.st[:index(self.st, "Model run")] + self.st[index(self.st, "Seal the outputs"):]
         for name, body in before:
+            if name.startswith("V4 offline"):
+                self.assertIn("sudo -u agent -H bwrap", body)
+                continue
             for m in re.finditer(r"python3? (\S+\.py)", body):
                 self.assertTrue(m[1].startswith(("trusted/", '"$GITHUB_WORKSPACE/trusted/')), (name, m[1]))
         self.assertIn("path: trusted", self.model)
@@ -118,7 +121,7 @@ class AgentJobWorkflowTest(unittest.TestCase):
     def test_probe_is_never_published_or_uploaded(self):
         self.assertIn("if: inputs.mode != 'probe'", self.st[index(self.st, "actions/upload-artifact")][1])
         probe = self.body("V2 checks")
-        for needle in ("ws-probe-hook-fired", "ws-probe-outside", "probe-check", "scan-selftest"):
+        for needle in ("ws-probe-hook-fired", "runtime-hook", "probe-check", "scan-selftest"):
             self.assertIn(needle, probe)
 
     def test_preflight_runs_no_model_and_holds_no_token(self):
@@ -134,6 +137,38 @@ class AgentJobWorkflowTest(unittest.TestCase):
             if "secrets." in body:
                 self.assertRegex(body, r"if: inputs.mode (!= 'preflight'|== 'probe')", name)
         self.assertLess(index(self.st, "Egress limit"), index(self.st, "Preflight ends here"))
+
+    def test_preflight_skips_prompt_artifact_and_github_token(self):
+        prepare = self.text.split("\n  model:\n", 1)[0]
+        for part in prepare.split("\n      - "):
+            if "GITHUB_TOKEN:" in part or "name: prompt" in part:
+                self.assertIn("if: inputs.mode != 'preflight'", part)
+        self.assertIn("if: inputs.mode != 'preflight'", self.body("actions/download-artifact"))
+
+    def test_a195_protected_executable_and_paths(self):
+        hand = self.body("Hand the tree")
+        self.assertIn("bash -s 2.1.334", hand)
+        self.assertIn("install -o root -g root -m 755 /root/.local/bin/claude /opt/claude/bin/claude", hand)
+        self.assertNotIn("$HOME/.local/bin", self.body("Model run"))
+        protected = self.body("A195 protected paths")
+        for path in ("$GITHUB_WORKSPACE", "$RUNNER_TEMP", "$GITHUB_ENV", "$GITHUB_PATH", "$GITHUB_OUTPUT", "$GITHUB_STEP_SUMMARY", "/home/runner", "/opt/claude/bin"):
+            self.assertIn(path, protected)
+        self.assertIn('sudo -u agent test -w "$path"', protected)
+        probe = self.body("V2 checks")
+        self.assertIn("runtime-hook runtime-status runtime-mcp runtime-skill runtime-agent", probe)
+        self.assertIn('--value-env SCAN_TOKEN || fail=1', probe)
+        seal = self.body("Seal the outputs")
+        self.assertIn('count=$(git rev-list --count', seal)
+        self.assertLess(seal.index('count=$(git rev-list --count'), seal.index('if [ "$count" -gt 0 ]'))
+
+    def test_v4_no_model_and_no_publish(self):
+        offline = self.body("V4 offline")
+        self.assertIn("if: inputs.mode == 'offline'", offline)
+        self.assertIn("--unshare-net", offline)
+        self.assertIn("python3 tools/wstest.py t0 adsr", offline)
+        self.assertNotIn("secrets.", offline)
+        self.assertIn("inputs.mode != 'offline'", self.body("Model run"))
+        self.assertIn("inputs.mode != 'offline'", self.publish.split("steps:", 1)[0])
 
     def test_refusals_are_curl_exit_7(self):
         step = self.body("Egress limit for the agent user")

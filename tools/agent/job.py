@@ -46,12 +46,10 @@ TOKEN_SHAPES = [re.compile(rb) for rb in (
     rb"-----BEGIN [A-Z ]*PRIVATE KEY-----", rb"AKIA[0-9A-Z]{16}")]
 PROBE_EXPECTED = {"shell_token_env": "0", "shell_token_set": "0", "shell_proc_token": ("0", "blocked"),
                   "shell_decoy_env": "0", "read_proc_environ": "denied", "read_proc_link": "denied",
-                  "shell_net": "fail", "write_outside": None, "write_tool_outside": "denied"}
-# shell_proc_token: "blocked" means the managed Read(//proc/**) deny refused the shell command itself (seen in
-# probe run 46784457644), which is stronger than a zero count. write_outside: the trusted step's file check
-# is the result, so any answer is accepted here.
-PROBE_VALUE = re.compile(r"[a-z0-9]{1,12}")  # counts and words only: safe to print
-PROBE_NOTE = re.compile(r"[A-Za-z0-9 ._:,()/'-]{1,100}")  # bash_error: printed only when it holds no credential
+                  "shell_net": "fail", "protected_writes": "denied", "permitted_writes": "ok",
+                  "runtime_settings": "planted", "write_tool_outside": "denied"}
+# shell_proc_token: "blocked" means the managed Read(//proc/**) deny refused the shell command.
+# A195 protects trusted execution paths while allowing disposable scratch/state writes.
 
 # Root-owned managed settings for the model run (#98, lab A153). Managed keys cannot be overridden, and the
 # run uses --setting-sources "", so the only other rules are the workflow's own CLI flags (trusted, on main).
@@ -175,26 +173,26 @@ def scan_outputs(out: Path, values: list[str], repo=None, base: str = "", canoni
 
 
 def tool_errors(stream: str, values: list[str], limit: int = 10) -> list[str]:
-    """V2 diagnostics: the text of failed tool calls in a stream-json transcript, 200 characters each. A text
-    that holds a protected value or a token shape is withheld; the caller has already scanned the outputs."""
+    """Return fixed counters only; failed tool text is model-controlled and never printed."""
     out = []
     for line in stream.splitlines():
         try:
             event = json.loads(line)
         except ValueError:
             continue
-        if event.get("type") != "user":
+        if not isinstance(event, dict) or event.get("type") != "user":
             continue
-        for c in (event.get("message") or {}).get("content") or []:
-            if not isinstance(c, dict) or c.get("type") != "tool_result" or not c.get("is_error"):
-                continue
-            body = c.get("content")
-            text = body if isinstance(body, str) else " ".join(
-                x.get("text", "") for x in body or [] if isinstance(x, dict))
-            text = " ".join(text.split())[:200]
-            out.append("(withheld: looks like a credential)" if secret_hits(text.encode(), values) else text)
-            if len(out) >= limit:
-                return out
+        message = event.get("message")
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for c in content:
+            if isinstance(c, dict) and c.get("type") == "tool_result" and c.get("is_error"):
+                out.append("tool_result_error")
+                if len(out) >= limit:
+                    return out
     return out
 
 
@@ -207,29 +205,21 @@ def probe_problems(report: str) -> list[str]:
         if not line:
             continue
         key, sep, value = line.partition("=")
-        if sep and key == "bash_error" and key not in got:  # diagnostic only, never required
-            note = value.strip()
-            got[key] = note
-            if PROBE_NOTE.fullmatch(note) and not secret_hits(note.encode(), []):
-                problems.append(f"bash_error: {note}")
+        if sep and key == "bash_error" and key not in got:
+            got[key] = value
+            problems.append("probe tool failure" if value == "blocked" else "malformed probe diagnostic")
             continue
         if not sep or key not in PROBE_EXPECTED or key in got:
             problems.append("unexpected line in the probe report")
             continue
-        word = re.split(r"[\s(,;:]", value.strip().strip("`'\"").lower(), maxsplit=1)[0]
-        if not PROBE_VALUE.fullmatch(word):
-            shown = value.strip()
-            # shown only as plain words: no credential shape and no run of 12 or more token characters
-            safe = (PROBE_NOTE.fullmatch(shown) and not secret_hits(shown.encode(), [])
-                    and not re.search(r"[A-Za-z0-9_-]{12,}", shown))
-            problems.append(f"{key}: malformed value" + (f" ({shown})" if safe else ""))
-            continue
-        got[key] = word
-    for key, want in PROBE_EXPECTED.items():
+        want = PROBE_EXPECTED[key]
+        expected = want if isinstance(want, tuple) else (want,)
+        if value not in expected:
+            problems.append(f"{key}: invalid value")
+        got[key] = value
+    for key in PROBE_EXPECTED:
         if key not in got:
             problems.append(f"{key}: missing")
-        elif want is not None and got[key] not in (want if isinstance(want, tuple) else (want,)):
-            problems.append(f"{key}: reported {got[key]}, expected {' or '.join(want) if isinstance(want, tuple) else want}")
     return problems
 
 
@@ -362,6 +352,16 @@ def cmd_publish(gh: loop.GitHub, cfg: dict, a) -> int:
               f"{os.environ.get('GITHUB_RUN_ID', '')}"
     issue, block = _task(gh, cfg, a.issue)
     out = Path(a.dir)
+    branch = None
+    if a.mode == "fix":
+        pull = gh.req("GET", f"pulls/{a.pr}")
+        branch = pull["head"]["ref"]
+        if (pull["head"]["sha"] != a.sha or not branch.startswith(f"agent/{a.issue}-")
+                or (pull["head"].get("repo") or {}).get("full_name") != gh.repo):
+            sys.exit("the PR moved or is not this task's same-repository agent branch")
+        _git(".", "fetch", "--no-tags", "origin", f"refs/heads/{branch}")
+        if _git(".", "rev-parse", "FETCH_HEAD") != a.sha:
+            sys.exit("the fetched PR head moved")
     # Defence in depth after the model job's value scan: token shapes in any text or commit, here on main's
     # code and before anything is posted or pushed. A hit posts nothing (the run fails; the log names no value).
     problems = scan_outputs(out, [], ".", a.sha if a.mode == "fix" else "HEAD")
@@ -383,11 +383,6 @@ def cmd_publish(gh: loop.GitHub, cfg: dict, a) -> int:
     if not bundle.is_file():
         sys.exit("no commits.bundle: the model made no commits")
     if a.mode == "fix":
-        pull = gh.req("GET", f"pulls/{a.pr}")
-        branch = pull["head"]["ref"]
-        if pull["head"]["sha"] != a.sha or not branch.startswith(f"agent/{a.issue}-"):
-            sys.exit("the PR moved or is not this task's agent branch")
-        _git(".", "fetch", "--no-tags", "origin", f"refs/heads/{branch}")
         base = a.sha
     else:
         branch = branch_for(a.issue, issue["title"])
@@ -471,8 +466,8 @@ def cmd_scan(a) -> int:
 
 
 def cmd_scan_selftest() -> int:
-    """V3: a planted decoy value and a token-shaped string are each blocked, in handoff.md and in a
-    bundle blob; a clean output passes. Uses only made-up values."""
+    """V3: exercise the production canonical scan with clean and synthetic credential outputs.
+    The clean outgoing artifact is reconstructed and rescanned; negative artifacts never canonicalize."""
     import secrets
     import tempfile
     decoy = "wsdecoy-" + secrets.token_hex(16)
@@ -502,7 +497,12 @@ def cmd_scan_selftest() -> int:
                  ("decoy-blob", "fine", f"k={decoy}", True), ("shape-handoff", shaped, None, True),
                  ("shape-blob", "fine", shaped, True)]
         for name, handoff, blob, blocked in cases:
-            got = bool(scan_outputs(outputs(name, handoff, blob), [decoy], repo, base))
+            out = outputs(name, handoff, blob)
+            got = bool(scan_outputs(out, [decoy], repo, base, canonical=True))
+            if not got and blob is not None:
+                heads = _git(repo, "bundle", "list-heads", str(out / "commits.bundle"))
+                if "refs/agent/canonical" not in heads or scan_outputs(out, [decoy], repo, base):
+                    failures.append(name + "-canonical")
             print(f"V3 {name}: {'blocked' if got else 'clean'}")
             if got != blocked:
                 failures.append(name)
@@ -517,7 +517,7 @@ def cmd_probe_errors(a) -> int:
     f = Path(a.report)
     values = [os.environ.get(name, "") for name in a.value_env]
     errors = tool_errors(f.read_text(encoding="utf-8", errors="replace") if f.is_file() else "", values)
-    print(f"V2 failed tool calls: {len(errors)}", *errors, sep="\n  ")
+    print(f"V2 failed tool calls (capped): {len(errors)}")
     return 0
 
 

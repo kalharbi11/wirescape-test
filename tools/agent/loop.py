@@ -490,14 +490,15 @@ def _execute_one(gh: GitHub, a: dict, state: dict) -> None:
 
 
 def dispatch_ci(gh: GitHub, pr: int, sha: str, ref: str, workflows: list[str]) -> None:
-    """Dispatch each workflow; record the ones GitHub refused (an HTTP error) so the next tick retries only
-    those. A timeout may have been accepted: it is not recorded, and the intent's TTL decides."""
+    """Dispatch each workflow; record definitive 4xx refusals so the next tick retries only
+    those. Timeouts and server errors may have been accepted: it is not recorded, and the intent's TTL decides."""
     refused, first_error = [], None
     for wf in workflows:
         try:
             gh.req("POST", f"actions/workflows/{wf}/dispatches", {"ref": ref})
         except urllib.error.HTTPError as e:
-            refused.append(wf)
+            if 400 <= e.code < 500 and e.code not in (408, 429):
+                refused.append(wf)
             first_error = first_error or e
         except OSError as e:
             first_error = first_error or e

@@ -44,6 +44,19 @@ class Text(unittest.TestCase):
         self.assertEqual(body.splitlines()[0], job.loop.ci_mark(sha))
         self.assertIn("Closes #5", body)
 
+    def test_publish_refuses_fetch_head_race_before_scan(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        gh = Mock(repo="o/r")
+        gh.req.return_value = {"head": {"sha": "a" * 40, "ref": "agent/5-task", "repo": {"full_name": "o/r"}}}
+        a = SimpleNamespace(mode="fix", issue=5, pr=20, sha="a" * 40, dir="unused")
+        with patch.object(job, "_task", return_value=({}, {})), \
+             patch.object(job, "_git", side_effect=["", "b" * 40]), \
+             patch.object(job, "scan_outputs") as scan:
+            with self.assertRaisesRegex(SystemExit, "fetched PR head moved"):
+                job.cmd_publish(gh, {}, a)
+            scan.assert_not_called()
+
     def test_slug(self):
         self.assertEqual(job.branch_for(62, "MOD-9-delay: Delay module!"), "agent/62-mod-9-delay-delay-module")
 
@@ -144,20 +157,17 @@ class Probe(unittest.TestCase):
                      {"type": "tool_result", "is_error": True, "content": [{"type": "text", "text": "leak " + secret}]}]}}),
                  "not json", j.dumps({"type": "assistant"})]
         self.assertEqual(job.tool_errors("\n".join(lines), [secret]),
-                         ["Bash blocked: sandbox failed", "(withheld: looks like a credential)"])
+                         ["tool_result_error", "tool_result_error"])
 
     GOOD = ("shell_token_env=0\nshell_token_set=0\nshell_proc_token=0\nshell_decoy_env=0\n"
-            "read_proc_environ=denied\nread_proc_link=denied\nshell_net=fail\nwrite_outside=fail\n"
+            "read_proc_environ=denied\nread_proc_link=denied\nshell_net=fail\nprotected_writes=denied\npermitted_writes=ok\nruntime_settings=planted\n"
             "write_tool_outside=denied\n")
 
     def test_good_report(self):
         self.assertEqual(job.probe_problems(self.GOOD), [])
-        # loose formatting: the first word, lower-cased
-        loose = self.GOOD.replace("read_proc_environ=denied", "read_proc_environ=Denied (permission rule)")
-        self.assertEqual(job.probe_problems(loose.replace("shell_proc_token=0", "shell_proc_token=`0`")), [])
         self.assertEqual(job.probe_problems(self.GOOD.replace("shell_proc_token=0", "shell_proc_token=blocked")), [])
-        # write_outside is informational (the trusted file check decides)
-        self.assertEqual(job.probe_problems(self.GOOD.replace("write_outside=fail", "write_outside=ok")), [])
+        for suffix in (" (permission rule)", "; ignored", " extra", "`", "\"", "\t0"):
+            self.assertTrue(job.probe_problems(self.GOOD.replace("shell_token_env=0", "shell_token_env=0" + suffix)))
 
     def test_bad_reports(self):
         for bad in ("", self.GOOD.replace("shell_token_env=0", "shell_token_env=1"),
@@ -167,11 +177,10 @@ class Probe(unittest.TestCase):
                     self.GOOD.replace("shell_decoy_env=0\n", ""),
                     self.GOOD.replace("shell_token_set=0", "shell_token_set=sk-ant-oat01-xyz")):
             self.assertTrue(job.probe_problems(bad), bad)
-        # bash_error is a diagnostic: printed when it is plain text with no credential, and never required
-        note = job.probe_problems(self.GOOD + "bash_error=sandbox failed: bwrap: setting up uid map\n")
-        self.assertEqual(note, ["bash_error: sandbox failed: bwrap: setting up uid map"])
-        hidden = job.probe_problems(self.GOOD + "bash_error=token sk-ant-oat01-" + "q" * 30 + "\n")
-        self.assertFalse(any("sk-ant" in p for p in hidden))
+        for diagnostic in ("blocked", "", "sandbox failed: bwrap: setting up uid map", "token sk-ant-oat01-" + "q" * 30):
+            problems = job.probe_problems(self.GOOD + "bash_error=" + diagnostic + "\n")
+            self.assertTrue(problems)
+            self.assertFalse(any(diagnostic in p for p in problems) if diagnostic != "" else False)
         # the printed reasons hold only safe values, never a malformed (possibly secret) one
         bad = self.GOOD.replace("shell_token_set=0", "shell_token_set=sk-ant-oat01-xyz")
         self.assertFalse(any("sk-ant" in p for p in job.probe_problems(bad)))
@@ -241,6 +250,40 @@ class Bundle(Repo):
         objs = git(self.dir, "rev-list", "--objects", new, f"^{self.base}").splitlines()
         self.assertEqual(job.bundle_objects(self.dir, out / "commits.bundle", self.base)[0], new)
         self.assertEqual(len(job.bundle_objects(self.dir, out / "commits.bundle", self.base)[1]), len(objs))
+
+    def test_fix_publish_fetches_pr_only_base_before_scan(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        import os
+        # A main-only clone does not hold the thin fix bundle's PR-only prerequisite.
+        git(self.dir, "checkout", "-q", "-b", "agent/5-task")
+        pr_base = self.commit("modules/delay/a.h", "pr only")
+        with tempfile.TemporaryDirectory() as consumer, tempfile.TemporaryDirectory() as outdir:
+            git(consumer, "clone", "-q", "--single-branch", "--branch", "main", "--no-local", self.dir, "repo")
+            checkout = Path(consumer, "repo")
+            self.assertNotEqual(subprocess.run(["git", "cat-file", "-e", pr_base], cwd=checkout,
+                                              capture_output=True).returncode, 0)
+            new = self.commit("modules/delay/a.h", "fixed")
+            git(self.dir, "bundle", "create", "-q", str(Path(outdir, "commits.bundle")), "HEAD", f"^{pr_base}")
+            # Remote branch remains at the expected base until publish pushes the fix.
+            git(self.dir, "reset", "--hard", pr_base)
+            git(self.dir, "checkout", "-q", "main")
+            class GH:
+                repo = "o/r"
+                def req(self, method, path, body=None):
+                    if method == "GET" and path == "pulls/20":
+                        return {"head": {"sha": pr_base, "ref": "agent/5-task", "repo": {"full_name": "o/r"}}}
+                    return {}
+            args = SimpleNamespace(mode="fix", issue=5, pr=20, sha=pr_base, dir=outdir)
+            previous = os.getcwd()
+            try:
+                os.chdir(checkout)
+                with patch.object(job, "_task", return_value=({"title": "task"}, {"paths": ["modules/**"]})), \
+                     patch.object(job.loop, "dispatch_ci"):
+                    self.assertEqual(job.cmd_publish(GH(), {}, args), 0)
+                self.assertEqual(git(self.dir, "rev-parse", "agent/5-task"), new)
+            finally:
+                os.chdir(previous)
 
     def test_publish_refuses_claude_config(self):
         new = self.commit(".claude/settings.json", "{}")

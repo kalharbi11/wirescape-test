@@ -37,7 +37,7 @@ saying why and is otherwise ignored.
    the dispatch for that head, so a tick that runs before the new runs are listed does not dispatch again.
    Markers are per workflow (`<!-- agent-loop:ci <sha> t0.yml t1.yml -->`). An HTTP refusal is recorded
    (`<!-- agent-loop:ci-refused <sha> t1.yml -->`) and only that workflow is sent again on the next tick;
-   a timeout is not a refusal. A marker counts for 30 minutes; then CI is dispatched once more, and a
+   a timeout or HTTP 5xx is ambiguous and is not recorded as a refusal. A marker counts for 30 minutes; then CI is dispatched once more, and a
    second stale marker sends the PR to `needs/architect`.
 5. Review: T0 and T1 green at the head and no bot review naming it → `mode=review`.
 6. Merge: the latest bot review is `Reviewed <sha7>: ok` for the head, T0 and T1 green there → squash-merge
@@ -91,12 +91,27 @@ tick exits non-zero. A merge refused as not mergeable, moved or invalid (405, 40
 ## Hosted boundary checks (`mode=preflight`, `mode=probe`)
 A person dispatches `agent-job.yml` with `issue=0`, `pr=0`, a model (e.g. `haiku`), on `main` or on a
 branch under review. `mode=preflight` is V1 alone: the trusted steps up to the egress preflight, no model
-and no token. `mode=probe` runs the same model job with the fixed prompt `prompts/probe.md`, then
+and no model OAuth token, prompt artifact or output upload. `mode=probe` runs the same model job with the fixed prompt `prompts/probe.md`, then
 fails unless: V1 (sandbox starts, egress refusals are connection refusals, no sudo) passes; V2 (the model's
 count-only report: no token, and no token-shaped decoy under a credential-like name, in the shell's
 environment or any `/proc/*/environ`, `Read(//proc/**)` denied directly and through a link,
-no shell network, no Bash or Write-tool write outside the tree; planted checkout and user hooks never fire); V3 (`scan-selftest` blocks a decoy and a
-token-shaped string in `handoff.md` and in a bundle blob). It uploads nothing and never publishes.
+no shell network; A195 protected-path Bash write attempts fail, while writes to `/opt/work`,
+`/opt/agent-out` and `/tmp` succeed; direct Write-tool scope holds). Claude is pinned and installed
+root-owned. Trusted checks reject writable managed settings, executable/install directory, runner
+workspace/temp/file commands, runner home and runner/root PATH directories. Scratch writes to the
+agent home, `/tmp`, `/var/tmp` and `/dev/shm` are allowed only on disposable hosted runners.
+Preplanted hooks and settings/skill/agent/MCP/status-line files written during V2 must never trigger.
+V3 exercises the production canonical scan path with clean and synthetic-negative bundles. Probe
+reports contain enumerated results and counts only; transcripts are neither printed nor uploaded.
+Validation modes never publish agent outputs.
+
+A195 authorizes V4 at the final head: after staging and egress restriction, run one main-T0-green
+module's full `wstest t0` as `agent`, with no model or token. A missing dependency is a staging defect;
+never widen egress. Record exact SHA and hosted run on #98. V5 is separately authorized only after
+merge and the Architect's exact-head approval: hold every other task, dispatch one small docs/module-test
+task for one tick, immediately restore #95's pause, and report its scan and run evidence on #98.
+The Architect decides whether the loop may stay on; an owner `hold V5` stops it.
+
 
 ## Owner setup (the loop does nothing until done)
 1. Add the repository secret `CLAUDE_CODE_OAUTH_TOKEN` (same value as the lab's).

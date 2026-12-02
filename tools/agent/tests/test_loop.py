@@ -343,6 +343,16 @@ class Execute(unittest.TestCase):
         self.assertEqual(notes[1].splitlines()[0], loop.ci_refused_mark(H, ["t1.yml"]))
         self.assertIn(("PATCH", "issues/1"), [(m, p) for m, p, _ in gh.calls])
 
+    def test_dispatch_refusal_both_orders_and_both_refused(self):
+        for refused in (["t0.yml"], ["t1.yml"], ["t0.yml", "t1.yml"]):
+            gh = FakeGitHub(fail={("POST", f"actions/workflows/{wf}/dispatches"): 422 for wf in refused})
+            with self.assertRaises(__import__("urllib.error", fromlist=["HTTPError"]).HTTPError):
+                loop.dispatch_ci(gh, 20, H, "agent/5-task", ["t0.yml", "t1.yml"])
+            calls = [p for m, p, b in gh.calls if p.endswith("/dispatches")]
+            self.assertEqual(len(calls), 2)
+            notes = [b["body"] for m, p, b in gh.calls if p == "issues/20/comments"]
+            self.assertEqual(notes[0].splitlines()[0], loop.ci_refused_mark(H, refused))
+
     def test_ci_timeout_is_not_a_refusal(self):
         # an ambiguous timeout may have been accepted: no refusal note, the TTL decides
         class Slow(FakeGitHub):
@@ -354,6 +364,17 @@ class Execute(unittest.TestCase):
         gh = Slow()
         loop.execute(gh, [{"op": "ci", "pr": 20, "sha": H, "ref": "agent/5-task", "workflows": ["t0.yml", "t1.yml"]}])
         self.assertEqual(len([1 for m, p, b in gh.calls if p == "issues/20/comments"]), 1)
+
+    def test_server_error_is_ambiguous(self):
+        for code in (500, 502, 503, 504):
+            gh = FakeGitHub(fail={("POST", "actions/workflows/t1.yml/dispatches"): code})
+            loop.execute(gh, [{"op": "ci", "pr": 20, "sha": H, "ref": "agent/5-task", "workflows": ["t0.yml", "t1.yml"]}])
+            self.assertEqual(len([1 for m, p, b in gh.calls if p == "issues/20/comments"]), 1)
+
+    def test_marker_failure_prevents_dispatch(self):
+        gh = FakeGitHub(fail={("POST", "issues/20/comments"): 500})
+        self.assertTrue(loop.execute(gh, [{"op": "ci", "pr": 20, "sha": H, "ref": "agent/5-task", "workflows": ["t0.yml", "t1.yml"]}]))
+        self.assertFalse(any(p.endswith("/dispatches") for _, p, _ in gh.calls))
 
     def test_ci_marker_posted_before_dispatch(self):
         gh = FakeGitHub()
