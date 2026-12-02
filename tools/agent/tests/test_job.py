@@ -152,6 +152,11 @@ class Probe(unittest.TestCase):
 
     def test_good_report(self):
         self.assertEqual(job.probe_problems(self.GOOD), [])
+        # loose formatting: the first word, lower-cased
+        loose = self.GOOD.replace("read_proc_environ=denied", "read_proc_environ=Denied (permission rule)")
+        self.assertEqual(job.probe_problems(loose.replace("shell_proc_token=0", "shell_proc_token=`0`")), [])
+        # write_outside is informational (the trusted file check decides)
+        self.assertEqual(job.probe_problems(self.GOOD.replace("write_outside=fail", "write_outside=ok")), [])
 
     def test_bad_reports(self):
         for bad in ("", self.GOOD.replace("shell_token_env=0", "shell_token_env=1"),

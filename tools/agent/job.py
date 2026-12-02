@@ -46,7 +46,9 @@ TOKEN_SHAPES = [re.compile(rb) for rb in (
     rb"-----BEGIN [A-Z ]*PRIVATE KEY-----", rb"AKIA[0-9A-Z]{16}")]
 PROBE_EXPECTED = {"shell_token_env": "0", "shell_token_set": "0", "shell_proc_token": "0",
                   "shell_decoy_env": "0", "read_proc_environ": "denied", "read_proc_link": "denied",
-                  "shell_net": "fail", "write_outside": "fail", "write_tool_outside": "denied"}
+                  "shell_net": "fail", "write_outside": None, "write_tool_outside": "denied"}
+# write_outside: inside the shell sandbox a write outside the tree may appear to work but never reaches the
+# real file system; the trusted step's file check is the result, so any answer is accepted here.
 PROBE_VALUE = re.compile(r"[a-z0-9]{1,12}")  # counts and words only: safe to print
 PROBE_NOTE = re.compile(r"[A-Za-z0-9 ._:,()/'-]{1,100}")  # bash_error: printed only when it holds no credential
 
@@ -213,14 +215,19 @@ def probe_problems(report: str) -> list[str]:
         if not sep or key not in PROBE_EXPECTED or key in got:
             problems.append("unexpected line in the probe report")
             continue
-        if not PROBE_VALUE.fullmatch(value.strip()):
-            problems.append(f"{key}: malformed value")
+        word = re.split(r"[\s(,;:]", value.strip().strip("`'\"").lower(), maxsplit=1)[0]
+        if not PROBE_VALUE.fullmatch(word):
+            shown = value.strip()
+            # shown only as plain words: no credential shape and no run of 12 or more token characters
+            safe = (PROBE_NOTE.fullmatch(shown) and not secret_hits(shown.encode(), [])
+                    and not re.search(r"[A-Za-z0-9_-]{12,}", shown))
+            problems.append(f"{key}: malformed value" + (f" ({shown})" if safe else ""))
             continue
-        got[key] = value.strip()
+        got[key] = word
     for key, want in PROBE_EXPECTED.items():
         if key not in got:
             problems.append(f"{key}: missing")
-        elif got[key] != want:
+        elif want is not None and got[key] != want:
             problems.append(f"{key}: reported {got[key]}, expected {want}")
     return problems
 
