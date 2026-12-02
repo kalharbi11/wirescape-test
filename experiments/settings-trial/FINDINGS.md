@@ -18,6 +18,9 @@ model `claude-haiku-5-5`, Claude Code 2.1.331 (hosted runner), 2026-12-02.
 | verdict | ok | ok (the trial can see a planted hook) |
 
 Not tried: `.claude/agents/**` and `.claude/skills/**` planted in the tree, and the lab's egress limit.
-Lab requests: none. Owner: continue (the flags go to the lab in #1182), promote, or stop.
+Lab requests: none.
+
+**Status: stopped, idle (owner, 2026-12-02).** The flags went to the lab in #1182. This branch stays as a
+reference for re-running the trial (push a change under this folder to a `claude/**` branch). It is not merged.
 
 Signed: claude-architect, 2026-12-02
