@@ -128,7 +128,7 @@ jobs:
           sudo -u agent -H git -C "$WORK" config user.email wirescape-agent@users.noreply.github.com
           sudo -u agent -H git config --global --add safe.directory "$WORK"
           # A195: the token-holding executable and its directory are never agent-writable.
-          sudo env HOME=/root bash -c 'set -euo pipefail; curl -fsSL https://claude.ai/install.sh | bash -s 2.1.334' > /dev/null
+          sudo env HOME=/root CLAUDE_INSTALL_ALLOW_SUDO=1 bash -c 'set -euo pipefail; curl -fsSL https://claude.ai/install.sh | bash -s 2.1.334' > /dev/null
           sudo install -d -o root -g root -m 755 /opt/claude/bin
           sudo install -o root -g root -m 755 /root/.local/bin/claude /opt/claude/bin/claude
       - name: Shell sandbox prerequisites (lab A153; with the env scrub, Claude Code isolates every shell command)
