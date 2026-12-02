@@ -231,7 +231,7 @@ jobs:
         run: |
           set -euo pipefail
           cd /
-          sudo -u agent -H bwrap --unshare-user --unshare-pid --unshare-net --ro-bind / / --bind "$WORK" "$WORK" --bind "$WORK_OUT" "$WORK_OUT" --bind /tmp /tmp --dev /dev --proc /proc --chdir "$WORK" python3 tools/wstest.py t0 adsr
+          sudo -u agent -H env PATH="$PATH" bwrap --unshare-user --unshare-pid --unshare-net --ro-bind / / --bind "$WORK" "$WORK" --bind "$WORK_OUT" "$WORK_OUT" --bind /tmp /tmp --dev /dev --proc /proc --chdir "$WORK" python3 tools/wstest.py t0 adsr
       - name: Preflight ends here (V1 only; no model, no token, nothing uploaded)
         if: inputs.mode == 'preflight'
         run: echo "V1 preflight complete at $(git -C work rev-parse HEAD)"

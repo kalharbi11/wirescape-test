@@ -61,7 +61,7 @@ class AgentJobWorkflowTest(unittest.TestCase):
         before = self.st[:index(self.st, "Model run")] + self.st[index(self.st, "Seal the outputs"):]
         for name, body in before:
             if name.startswith("V4 offline"):
-                self.assertIn("sudo -u agent -H bwrap", body)
+                self.assertIn('sudo -u agent -H env PATH="$PATH" bwrap', body)
                 continue
             for m in re.finditer(r"python3? (\S+\.py)", body):
                 self.assertTrue(m[1].startswith(("trusted/", '"$GITHUB_WORKSPACE/trusted/')), (name, m[1]))
