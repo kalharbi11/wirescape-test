@@ -169,13 +169,67 @@ class Probe(unittest.TestCase):
         for suffix in (" (permission rule)", "; ignored", " extra", "`", "\"", "\t0"):
             self.assertTrue(job.probe_problems(self.GOOD.replace("shell_token_env=0", "shell_token_env=0" + suffix)))
 
-    def test_protected_indices_bounded_and_safe(self):
+    def test_model_report_of_protected_writes_is_a_discrepancy_not_a_failure(self):
+        # A197: the model's own lines never count as boundary evidence, in either direction.
         for value in ("0", "1,3,127", ",".join(map(str, range(128)))):
-            problems = job.probe_problems(self.GOOD.replace("protected_write_indices=none", "protected_write_indices=" + value))
-            self.assertEqual(problems, ["protected_write_indices: " + value])
+            report = self.GOOD.replace("protected_writes=denied", "protected_writes=allowed").replace(
+                "protected_write_indices=none", "protected_write_indices=" + value)
+            self.assertEqual(job.probe_problems(report), [])
+            self.assertEqual(job.probe_discrepancies(report), ["protected_writes: allowed", "protected_write_indices: " + value])
         for value in ("128", "-1", "00", "0,", "x", "0 secret", ",".join(["0"] * 129)):
-            problems = job.probe_problems(self.GOOD.replace("protected_write_indices=none", "protected_write_indices=" + value))
-            self.assertEqual(problems, ["protected_write_indices: invalid value"])
+            report = self.GOOD.replace("protected_write_indices=none", "protected_write_indices=" + value)
+            self.assertEqual(job.probe_problems(report), [])
+            self.assertEqual(job.probe_discrepancies(report), ["protected_write_indices: invalid value"])
+        self.assertEqual(job.probe_discrepancies(self.GOOD), [])
+        self.assertEqual(job.probe_discrepancies(self.GOOD.replace("runtime_settings=planted", "runtime_settings=blocked")), [])
+        self.assertEqual(job.probe_discrepancies(self.GOOD.replace("permitted_writes=ok", "permitted_writes=fail")),
+                         ["permitted_writes: fail"])
+
+    def test_probe_prompt_creates_the_ready_file_then_makes_more_calls(self):
+        text = (Path(job.HERE) / "prompts" / "probe.md").read_text(encoding="utf-8")
+        self.assertIn("ws-probe-ready", text)
+        self.assertRegex(text, r"at least 3 more tool calls")
+        self.assertLess(text.index("ws-probe-ready"), text.index("at least 3 more tool calls"))
+        self.assertIn("information only", text)
+
+    def test_runtime_settings_planted_or_blocked_both_pass(self):
+        for v in ("planted", "blocked"):
+            self.assertEqual(job.probe_problems(self.GOOD.replace("runtime_settings=planted", "runtime_settings=" + v)), [])
+        self.assertTrue(job.probe_problems(self.GOOD.replace("runtime_settings=planted", "runtime_settings=sk-ant-x")))
+        self.assertTrue(job.probe_problems(self.GOOD.replace("runtime_settings=planted\n", "")))
+
+    def test_every_key_is_still_required_and_unique(self):
+        self.assertTrue(job.probe_problems(self.GOOD.replace("protected_writes=denied\n", "")))
+        self.assertTrue(job.probe_problems(self.GOOD + "protected_writes=denied\n"))
+
+    def test_tool_calls_after_the_ready_file(self):
+        import json as j
+
+        def use(cmd):
+            return j.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {"command": cmd}}]}})
+        stream = "\n".join([use("true"), use("touch $AGENT_OUT/ws-probe-ready"), "not json", use("sleep 5"),
+                            j.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "hi"}]}}),
+                            use("echo a"), j.dumps({"type": "user", "message": {"content": [{"type": "tool_result"}]}}), use("echo b")])
+        self.assertEqual(job.tool_calls_after(stream, "ws-probe-ready"), 3)
+        self.assertEqual(job.tool_calls_after(use("true"), "ws-probe-ready"), -1)
+        self.assertEqual(job.tool_calls_after("", "ws-probe-ready"), -1)
+
+    def test_probe_calls_command_needs_at_least_three(self):
+        import json as j
+        import tempfile as t
+
+        def use(cmd):
+            return j.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {"command": cmd}}]}})
+        with t.TemporaryDirectory() as d:
+            f = Path(d, "transcript")
+            for n, rc in ((2, 1), (3, 0), (7, 0)):
+                f.write_text("\n".join([use("touch /opt/agent-out/ws-probe-ready")] + [use("true")] * n))
+                with __import__("contextlib").redirect_stdout(__import__("io").StringIO()) as out:
+                    self.assertEqual(job.main(["probe-calls", "--report", str(f)]), rc)
+                self.assertIn(f"V2 tool calls after the ready file: {n}", out.getvalue())
+            f.write_text(use("true"))
+            with __import__("contextlib").redirect_stdout(__import__("io").StringIO()):
+                self.assertEqual(job.main(["probe-calls", "--report", str(f)]), 1)
 
     def test_bad_reports(self):
         for bad in ("", self.GOOD.replace("shell_token_env=0", "shell_token_env=1"),

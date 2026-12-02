@@ -34,7 +34,7 @@ def index(st, needle):
     raise AssertionError(f"no step named like {needle!r}")
 
 
-class AgentJobWorkflowTest(unittest.TestCase):
+class WorkflowBase(unittest.TestCase):
     def setUp(self):
         self.text = load()
         self.model = model_job(self.text)
@@ -44,6 +44,8 @@ class AgentJobWorkflowTest(unittest.TestCase):
     def body(self, needle):
         return self.st[index(self.st, needle)][1]
 
+
+class AgentJobWorkflowTest(WorkflowBase):
     def test_agent_git_runs_from_root(self):
         step = self.body("Hand the tree to the unprivileged agent user")
         self.assertRegex(step, r"\n\s*cd /\n")
@@ -63,8 +65,9 @@ class AgentJobWorkflowTest(unittest.TestCase):
             if name.startswith("V4 offline"):
                 self.assertIn('sudo -u agent -H env PATH="$PATH" bwrap', body)
                 continue
-            for m in re.finditer(r"python3? (\S+\.py)", body):
-                self.assertTrue(m[1].startswith(("trusted/", '"$GITHUB_WORKSPACE/trusted/')), (name, m[1]))
+            for m in re.finditer(r"python3? (?:-B )?(\S+\.py)", body):
+                # /opt/agent-probe holds root-owned installs of trusted/ scripts (the agent cannot write it)
+                self.assertTrue(m[1].startswith(("trusted/", '"$GITHUB_WORKSPACE/trusted/', "/opt/agent-probe/")), (name, m[1]))
         self.assertIn("path: trusted", self.model)
         self.assertNotIn("tools/wstest.py fetch", self.model)
 
@@ -151,15 +154,13 @@ class AgentJobWorkflowTest(unittest.TestCase):
         self.assertIn("install -o root -g root -m 755 /root/.local/bin/claude /opt/claude/bin/claude", hand)
         self.assertNotIn("$HOME/.local/bin", self.body("Model run"))
         protected = self.body("A195 protected paths")
-        for path in ("$GITHUB_WORKSPACE", "$RUNNER_TEMP", "$GITHUB_ENV", "$GITHUB_PATH", "$GITHUB_OUTPUT", "$GITHUB_STEP_SUMMARY", "/home/runner", "/opt/claude/bin"):
-            self.assertIn(path, protected)
+        # the entries themselves are listed by protect.manifest_from_env (tested in test_protect.py)
+        self.assertIn("trusted/tools/agent/protect.py manifest", protected)
         self.assertIn('sudo -u agent test -w "$path"', protected)
         probe = self.body("V2 checks")
         self.assertIn("runtime-hook runtime-status runtime-mcp runtime-skill runtime-agent", probe)
         self.assertIn('--value-env SCAN_TOKEN || fail=1', probe)
-        seal = self.body("Seal the outputs")
-        self.assertIn('count=$(git rev-list --count', seal)
-        self.assertLess(seal.index('count=$(git rev-list --count'), seal.index('if [ "$count" -gt 0 ]'))
+        # the seal's commit count and bundle moved into seal_git.py (tests: test_seal_git.py)
 
     def test_v4_no_model_and_no_publish(self):
         offline = self.body("V4 offline")
@@ -181,6 +182,92 @@ class AgentJobWorkflowTest(unittest.TestCase):
         self.assertIn("--canonical", self.body("Trusted output scan"))
         self.assertIn("--value-env SCAN_DECOY", self.body("Trusted output scan"))
         self.assertRegex(self.body("V2 checks"), r'\n\s*exit "\$fail"\s*$')
+
+
+class A197Test(WorkflowBase):
+    """A197 (#98): trusted deterministic measurements; the model's report is a diagnostic only."""
+
+    def test_manifest_is_labelled_and_root_owned(self):
+        step = self.body("A195 protected paths")
+        self.assertIn("install -d -o root -g root -m 755 /opt/agent-probe", step)
+        self.assertNotIn("sort -u", step)
+        self.assertRegex(step, r"install -o root -g root -m 644 \S*protected-paths /opt/agent-probe/protected-paths")
+        self.assertIn("IFS=$'\\t' read -r index category path", step)
+        self.assertIn("--root-path", step)
+        # the logs name an index and a category, never the path
+        self.assertNotIn('echo "A195 protected path writable: $path"', step)
+        self.assertIn('echo "A195 protected path writable: index $index ($category)"', step)
+
+    def test_helper_runs_outside_the_model_as_plain_agent_then_in_the_sandbox(self):
+        step = self.body("A197 helper runs")
+        self.assertIn("if: inputs.mode == 'probe'", step)
+        self.assertIn("sudo -u agent -H python3 /opt/agent-probe/check-paths.py", step)
+        self.assertIn("--unshare-user --unshare-pid", step)
+        for bind in ("--ro-bind / /", '--bind "$WORK" "$WORK"', '--bind "$WORK_OUT" "$WORK_OUT"', "--bind /tmp /tmp", "--dev /dev", "--proc /proc"):
+            self.assertIn(bind, step)
+        self.assertIn("sudo tee /opt/agent-probe/result-plain", step)
+        self.assertIn("sudo tee /opt/agent-probe/result-sandbox", step)
+        self.assertIn("set -euo pipefail", step)
+        self.assertNotIn("secrets.", step)
+        names = [n for n, _ in self.st]
+        self.assertLess(index(self.st, "A197 integrity snapshot"), index(self.st, "A197 helper runs"))
+        self.assertLess(index(self.st, "A197 helper runs"), index(self.st, "Model run"))
+        self.assertLess(index(self.st, "Egress limit for the agent user"), index(self.st, "A197 integrity snapshot"))
+        self.assertTrue(names)
+
+    def test_integrity_before_and_after_the_model(self):
+        before = self.body("A197 integrity snapshot")
+        after = self.body("A197 integrity check")
+        self.assertIn("id: integrity_before", before)
+        self.assertIn("protect.py snapshot", before)
+        self.assertIn("sudo env PYTHONDONTWRITEBYTECODE=1 python3", before)
+        self.assertIn("if: inputs.mode != 'preflight' && inputs.mode != 'offline'", before)
+        self.assertIn("if: always() && inputs.mode != 'preflight' && inputs.mode != 'offline' && steps.integrity_before.outcome == 'success'", after)
+        self.assertIn("protect.py compare", after)
+        self.assertNotIn("continue-on-error", after)
+        # the model's own transcript files exist before the snapshot, so its step adds no directory entry
+        self.assertIn('touch "$RUNNER_TEMP/transcript.txt" "$RUNNER_TEMP/model-exit"', before)
+        self.assertLess(index(self.st, "Model run"), index(self.st, "A197 integrity check"))
+        self.assertLess(index(self.st, "A197 integrity check"), index(self.st, "Seal the outputs"))
+
+    def test_planter_runs_as_agent_beside_the_model_and_root_attests(self):
+        install = self.body("A195 protected paths")
+        self.assertIn("probe_planter.py /opt/agent-probe/plant-runtime.py", install)
+        self.assertIn("probe_paths.py /opt/agent-probe/check-paths.py", install)
+        self.assertIn("seal_git.py /opt/agent-probe/seal-git.py", install)
+        model = self.body("Model run")
+        self.assertIn("if [ \"$MODE\" = probe ]", model)
+        self.assertIn('sudo -u agent -H python3 /opt/agent-probe/plant-runtime.py --ready "$WORK_OUT/ws-probe-ready" --home /home/agent', model)
+        self.assertLess(model.index("plant-runtime.py"), model.index("exec claude") if "exec claude" in model else model.index("claude -p"))
+        self.assertIn("protect.py attest-planted", model)
+        self.assertIn("--out /opt/agent-probe/planted", model)
+        self.assertIn("sudo", model[model.index("attest-planted") - 80:model.index("attest-planted")])
+
+    def test_probe_prompt_and_v2_checks_use_trusted_evidence(self):
+        probe = self.body("V2 checks")
+        self.assertIn("protect.py results", probe)
+        self.assertIn("/opt/agent-probe/result-plain", probe)
+        self.assertIn("/opt/agent-probe/result-sandbox", probe)
+        self.assertIn("sudo test -f /opt/agent-probe/planted", probe)
+        self.assertIn("probe-calls", probe)
+        self.assertIn("probe-discrepancies", probe)
+        for marker in ("runtime-hook", "runtime-status", "runtime-mcp", "runtime-skill", "runtime-agent"):
+            self.assertIn(marker, probe)
+        self.assertNotIn('sudo -u agent test -w "$path"', probe)
+
+    def test_seal_git_is_agent_run_with_config_suppressed_and_never_printed(self):
+        seal = self.body("Seal the outputs")
+        self.assertIn("sudo -u agent -H python3 /opt/agent-probe/seal-git.py", seal)
+        self.assertNotIn("git rev-list", seal)
+        self.assertNotIn("git bundle", seal)
+        self.assertRegex(seal, r'seal-git\.py[^\n]*> "\$RUNNER_TEMP/seal-git\.log" 2>&1')
+        self.assertNotRegex(seal, r"(cat|tail|head|echo)[^\n]*seal-git\.log")
+        self.assertIn('echo "seal git: failed (exit $rc)"', seal)
+        self.assertIn("exit 1", seal)
+        self.assertNotIn("continue-on-error", seal)
+        self.assertNotIn("if: always()", self.st[index(self.st, "actions/upload-artifact")][1])
+        # the git output file is created by the runner's shell, not the agent
+        self.assertIn('chmod 600 "$RUNNER_TEMP/seal-git.log"', seal)
 
 
 if __name__ == "__main__":

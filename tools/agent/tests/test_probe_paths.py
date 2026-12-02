@@ -87,20 +87,34 @@ with mock.patch.object(m.os, "open", side_effect=PermissionError) as opening, mo
                     opening.assert_called_once()
                     metadata.assert_called_once()
 
-    def test_path_extraction_preserves_boundary_entries(self):
-        # Execute production runner/root PATH extraction with deliberately disjoint entries.
-        workflow = (ROOT / '.github/workflows/agent-job.yml').read_text()
-        first = next(line.strip() for line in workflow.splitlines() if "printf '%s\\n' \"$PATH\" | tr" in line)
-        second = next(line.strip() for line in workflow.splitlines() if "sudo bash -c 'printf" in line)
-        second = second.replace('sudo bash -c', 'PATH=/root-first:/root-last /bin/bash -c')
-        shell = 'function tr() { /usr/bin/tr "$@"; }; export PATH=/runner-first:/runner-last\n' + first + '\n' + second + '\nprintf "\\n"\n'
-        bash = '/bin/bash'
-        if os.name == 'nt':
-            git = shutil.which('git')
-            self.assertIsNotNone(git, 'Git for Windows is required by the repository')
-            candidates = [parent / suffix for parent in Path(git).resolve().parents
-                          for suffix in ('bin/bash.exe', 'usr/bin/bash.exe')]
-            bash = str(next((path for path in candidates if path.is_file()), candidates[0]))
-            self.assertTrue(Path(bash).is_file(), 'Git Bash must accompany Git for Windows')
-        lines = subprocess.check_output([bash, '-c', shell], text=True).splitlines()
-        self.assertEqual(lines, ['/runner-first', '/runner-last', '/root-first', '/root-last'])
+    def test_helper_reads_the_labelled_manifest(self):
+        spec = importlib.util.spec_from_file_location('probe_paths', ROOT / 'tools/agent/probe_paths.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        text = '0\tsettings\t/etc/claude-code\n1\trunner-path\t/usr/bin\n'
+        self.assertEqual(module.read_manifest(text), ['/etc/claude-code', '/usr/bin'])
+        for bad in ('/etc/claude-code\n', '0\tsettings\n', '1\tsettings\t/a\n', '0\tx\ty\tz\n'):
+            with self.assertRaises(ValueError, msg=bad):
+                module.read_manifest(bad)
+
+    def test_helper_output_has_only_numbers_and_words(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / 'target'
+            target.write_text('x')
+            target.chmod(0o400)
+            manifest = root / 'protected-paths'
+            manifest.write_text('0\tsettings\t' + str(target) + '\n')
+            positive = root / 'pos'
+            positive.mkdir()
+            code = ('import importlib.util, sys\n'
+                    's=importlib.util.spec_from_file_location("p", sys.argv[1]); m=importlib.util.module_from_spec(s); s.loader.exec_module(m)\n'
+                    'sys.exit(m.main(sys.argv[2], [sys.argv[3]]))')
+            result = subprocess.run([sys.executable, '-c', code, str(ROOT / 'tools/agent/probe_paths.py'), str(manifest), str(positive)],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            lines = result.stdout.splitlines()
+            self.assertEqual([line.split('=')[0] for line in lines],
+                             ['protected_writes', 'protected_write_indices', 'permitted_writes'])
+            self.assertNotIn(str(target), result.stdout)
+            self.assertNotIn('settings', result.stdout)
