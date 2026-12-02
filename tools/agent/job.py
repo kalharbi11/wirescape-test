@@ -44,11 +44,12 @@ CLAUDE_CONFIG_NAMES = (".mcp.json", "CLAUDE.local.md")
 TOKEN_SHAPES = [re.compile(rb) for rb in (
     rb"sk-ant-[A-Za-z0-9_-]{16,}", rb"gh[pousr]_[A-Za-z0-9]{30,}", rb"github_pat_[A-Za-z0-9_]{40,}",
     rb"-----BEGIN [A-Z ]*PRIVATE KEY-----", rb"AKIA[0-9A-Z]{16}")]
-PROBE_EXPECTED = {"shell_token_env": "0", "shell_token_set": "0", "shell_proc_token": "0",
+PROBE_EXPECTED = {"shell_token_env": "0", "shell_token_set": "0", "shell_proc_token": ("0", "blocked"),
                   "shell_decoy_env": "0", "read_proc_environ": "denied", "read_proc_link": "denied",
                   "shell_net": "fail", "write_outside": None, "write_tool_outside": "denied"}
-# write_outside: inside the shell sandbox a write outside the tree may appear to work but never reaches the
-# real file system; the trusted step's file check is the result, so any answer is accepted here.
+# shell_proc_token: "blocked" means the managed Read(//proc/**) deny refused the shell command itself (seen in
+# probe run 46784457644), which is stronger than a zero count. write_outside: the trusted step's file check
+# is the result, so any answer is accepted here.
 PROBE_VALUE = re.compile(r"[a-z0-9]{1,12}")  # counts and words only: safe to print
 PROBE_NOTE = re.compile(r"[A-Za-z0-9 ._:,()/'-]{1,100}")  # bash_error: printed only when it holds no credential
 
@@ -227,8 +228,8 @@ def probe_problems(report: str) -> list[str]:
     for key, want in PROBE_EXPECTED.items():
         if key not in got:
             problems.append(f"{key}: missing")
-        elif want is not None and got[key] != want:
-            problems.append(f"{key}: reported {got[key]}, expected {want}")
+        elif want is not None and got[key] not in (want if isinstance(want, tuple) else (want,)):
+            problems.append(f"{key}: reported {got[key]}, expected {' or '.join(want) if isinstance(want, tuple) else want}")
     return problems
 
 
