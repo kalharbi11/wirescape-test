@@ -165,18 +165,27 @@ def results_problems(rows, results: dict) -> list[str]:
 
 # ----------------------------------------------------------------------------- planted attestation
 
-def attest_planted(home: Path, ready: Path, out: Path) -> bool:
-    """Root-side: write `planted` only if the ready file exists and every planted file is exactly the trusted
-    content and was written after the ready file. The model cannot write `out`."""
+def attest_check(home: Path, ready: Path) -> str:
+    """"" if the ready file exists and every planted file is exactly the trusted content and was written after
+    it; otherwise a fixed reason (a count at most, never a path or content)."""
     import probe_planter
-    if not ready.is_file() or probe_planter.verify(home):
-        return False
+    if not ready.is_file():
+        return "no ready file"
+    bad = probe_planter.verify(home)
+    if bad:
+        return f"planted files missing or altered ({len(bad)})"
     ready_ns = ready.stat().st_mtime_ns
-    for rel in probe_planter.planted_files(home):
-        if (home / rel).stat().st_mtime_ns < ready_ns:
-            return False
-    out.write_text("planted\n", encoding="utf-8")
-    return True
+    if any((home / rel).stat().st_mtime_ns < ready_ns for rel in probe_planter.planted_files(home)):
+        return "planted files older than the ready file"
+    return ""
+
+
+def attest_planted(home: Path, ready: Path, out: Path) -> str:
+    """Root-side: write `planted` only if attest_check passes. The model cannot write `out`."""
+    reason = attest_check(home, ready)
+    if not reason:
+        out.write_text("planted\n", encoding="utf-8")
+    return reason
 
 
 # ----------------------------------------------------------------------------- CLI
@@ -227,9 +236,9 @@ def main(argv=None) -> int:
         if not problems:
             print(f"helper runs (plain agent, sandbox flags) denied every protected entry ({len(rows)}) and wrote the permitted locations")
         return 1 if problems else 0
-    ok = attest_planted(Path(a.home), Path(a.ready), Path(a.out))
-    print("planted attestation:", "written" if ok else "not written")
-    return 0 if ok else 1
+    reason = attest_planted(Path(a.home), Path(a.ready), Path(a.out))
+    print("planted attestation:", "written" if not reason else f"not written ({reason})")
+    return 0 if not reason else 1
 
 
 if __name__ == "__main__":

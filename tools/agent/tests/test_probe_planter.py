@@ -110,6 +110,16 @@ class Attestation(unittest.TestCase):
         (self.home / ".claude" / "settings.json").write_text("{}")
         self.assertEqual(self.attest(), 1)
 
+    def test_failure_names_a_fixed_reason_only(self):
+        self.assertEqual(protect.attest_check(self.home, self.ready), "no ready file")
+        self.ready.write_text("")
+        self.assertEqual(protect.attest_check(self.home, self.ready), "planted files missing or altered (4)")
+        probe_planter.plant(self.home)
+        self.assertEqual(protect.attest_check(self.home, self.ready), "")
+        future = time.time() + 100
+        os.utime(self.ready, (future, future))
+        self.assertEqual(protect.attest_check(self.home, self.ready), "planted files older than the ready file")
+
 
 if __name__ == "__main__":
     unittest.main()

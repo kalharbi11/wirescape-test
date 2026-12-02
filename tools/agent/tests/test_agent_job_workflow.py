@@ -230,21 +230,26 @@ class A197Test(WorkflowBase):
         self.assertLess(index(self.st, "Model run"), index(self.st, "A197 integrity check"))
         self.assertLess(index(self.st, "A197 integrity check"), index(self.st, "Seal the outputs"))
 
-    def test_planter_runs_as_agent_beside_the_model_and_root_attests(self):
+    def test_planter_runs_as_agent_beside_the_model_and_root_attests_at_once(self):
         install = self.body("A195 protected paths")
         self.assertIn("probe_planter.py /opt/agent-probe/plant-runtime.py", install)
         self.assertIn("probe_paths.py /opt/agent-probe/check-paths.py", install)
         self.assertIn("seal_git.py /opt/agent-probe/seal-git.py", install)
         model = self.body("Model run")
         self.assertIn("if [ \"$MODE\" = probe ]", model)
-        self.assertIn('sudo -u agent -H python3 /opt/agent-probe/plant-runtime.py --ready "$WORK_OUT/ws-probe-ready" --home /home/agent', model)
-        self.assertLess(model.index("plant-runtime.py"), model.index("exec claude") if "exec claude" in model else model.index("claude -p"))
+        plant = 'sudo -u agent -H python3 /opt/agent-probe/plant-runtime.py --ready "$WORK_OUT/ws-probe-ready" --home /home/agent'
+        self.assertIn(plant, model)
+        # the root attestation follows the planter in the same background job, before the model can overwrite anything
+        job_start = model.index("(\n") if "(\n" in model else model.index("( ")
+        self.assertLess(job_start, model.index("plant-runtime.py"))
+        self.assertLess(model.index("plant-runtime.py"), model.index("attest-planted"))
+        self.assertLess(model.index("attest-planted"), model.index("claude -p"))
         self.assertRegex(model, r'protect\.py"? attest-planted')
         self.assertIn("--out /opt/agent-probe/planted", model)
+        self.assertRegex(model, r"\) &\n\s*planter=\$!")
         # a planter still waiting for a ready file is stopped, never waited on (kill -0 cannot signal root's sudo)
         self.assertIn("sudo pkill -KILL -f '[/]opt/agent-probe/plant-runtime.py'", model)
         self.assertLess(model.index("sudo pkill -KILL -f '[/]opt/agent-probe/plant-runtime.py'"), model.index('wait "$planter"'))
-        self.assertIn("sudo", model[model.index("attest-planted") - 80:model.index("attest-planted")])
 
     def test_probe_prompt_and_v2_checks_use_trusted_evidence(self):
         probe = self.body("V2 checks")

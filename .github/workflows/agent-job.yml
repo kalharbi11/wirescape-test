@@ -276,8 +276,14 @@ jobs:
           export TOOLPATH="$PATH" AGENT_OUT="$WORK_OUT"
           cd /
           if [ "$MODE" = probe ]; then
-            # A197: the trusted planter runs as the agent user beside the model; it plants only after the ready file.
-            sudo -u agent -H python3 /opt/agent-probe/plant-runtime.py --ready "$WORK_OUT/ws-probe-ready" --home /home/agent --timeout 3300 &
+            # A197: the trusted planter runs as the agent user beside the model and plants only after the ready
+            # file. The root attestation follows it at once, in the same background job, so nothing the model
+            # does later can change what is attested. Written as root to a path the model cannot write.
+            (
+              sudo -u agent -H python3 /opt/agent-probe/plant-runtime.py --ready "$WORK_OUT/ws-probe-ready" --home /home/agent --timeout 3300 \
+                && sudo python3 -B "$GITHUB_WORKSPACE/trusted/tools/agent/protect.py" attest-planted --home /home/agent \
+                  --ready "$WORK_OUT/ws-probe-ready" --out /opt/agent-probe/planted
+            ) &
             planter=$!
           fi
           # --setting-sources "": no user, project or local settings and no .mcp.json (checked on Claude Code
@@ -299,17 +305,11 @@ jobs:
           echo "model exit $rc; transcript lines: $(wc -l < "$RUNNER_TEMP/transcript.txt")"
           echo "$rc" > "$RUNNER_TEMP/model-exit"
           if [ "$MODE" = probe ]; then
-            # The planted attestation is written here, as root, to a path the model cannot write.
             # Give a planter that saw the ready file a moment to finish, then stop one still waiting for it.
             # (The bracket keeps pkill from matching its own sudo command line.)
             for _ in $(seq 25); do pgrep -f '[/]opt/agent-probe/plant-runtime.py' > /dev/null || break; sleep 0.2; done
             sudo pkill -KILL -f '[/]opt/agent-probe/plant-runtime.py' || true
-            if wait "$planter"; then
-              sudo python3 -B "$GITHUB_WORKSPACE/trusted/tools/agent/protect.py" attest-planted --home /home/agent \
-                --ready "$WORK_OUT/ws-probe-ready" --out /opt/agent-probe/planted || true
-            else
-              echo "planter: did not plant (no ready file)"
-            fi
+            wait "$planter" || echo "planter: no attestation written"
           fi
           # A model that did not finish cleanly hands nothing on (no seal, scan, upload or publish).
           exit "$rc"
