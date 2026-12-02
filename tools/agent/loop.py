@@ -27,6 +27,35 @@ REVIEW_CHANGES = re.compile(r"Changes requested ([0-9a-f]{7}):\s*$")
 RUN_TITLE = re.compile(r"agent-job (build|fix|review) issue (\d+) pr (\d+) sha ([0-9a-f]*)\s*$")
 BRANCH_RE = re.compile(r"agent/(\d+)-")
 JOB_WF = "agent-job.yml"
+CI_MARK = re.compile(r"<!-- agent-loop:ci(-refused)? ([0-9a-f]{40})((?: [a-z0-9]+\.yml)*) -->\s*$")
+CI_WORKFLOWS = ["t0.yml", "t1.yml"]
+CI_MARK_TTL = dt.timedelta(minutes=30)
+
+
+def ci_mark(sha: str, workflows: list[str] | None = None) -> str:
+    """First line of the trusted note that records the intent to dispatch t0/t1 for one head (#98 item 3)."""
+    return f"<!-- agent-loop:ci {sha} {' '.join(workflows or CI_WORKFLOWS)} -->"
+
+
+def ci_refused_mark(sha: str, workflows: list[str]) -> str:
+    """First line of the note that records workflows GitHub refused to dispatch for one head."""
+    return f"<!-- agent-loop:ci-refused {sha} {' '.join(workflows)} -->"
+
+
+def ci_marks(p: dict, bots: set[str], wf: str) -> list[str]:
+    """Times of this head's dispatch intents for wf (bot comments, or the bot-written PR body) that no later
+    refusal for wf cancels. A missing time sorts first, so it counts as stale."""
+    texts = [(c["body"], c.get("created_at", "")) for c in p["comments"] if c["login"] in bots]
+    if p.get("author") in bots:
+        texts.append((p.get("body") or "", p.get("created_at", "")))
+    intents, refusals = [], []
+    for text, when in texts:
+        first = text.splitlines()[0] if text else ""
+        m = CI_MARK.match(first)
+        if m and m[2] == p["head_sha"] and wf in (m[3].split() or CI_WORKFLOWS):
+            (refusals if m[1] else intents).append(when or "")
+    last_refusal = max(refusals, default=None)
+    return [w for w in intents if last_refusal is None or w > last_refusal]
 
 
 # ----------------------------------------------------------------------------- task block, globs
@@ -123,8 +152,10 @@ def decide(snap: dict, cfg: dict, now: dt.datetime) -> list[dict]:
     board = snap.get("board")
     paused = bool(cfg.get("paused")) or bool(board and "agent/paused" in board["labels"])
 
-    def label(n, add=(), remove=()):
-        acts.append({"op": "label", "issue": n, "add": list(add), "remove": list(remove)})
+    def label(n, add=(), remove=(), after=False):
+        """after: only if the dispatch just before it went through (execute skips it otherwise)."""
+        acts.append({"op": "label", "issue": n, "add": list(add), "remove": list(remove)}
+                    | ({"after_dispatch": True} if after else {}))
         if n in labels:
             labels[n] = (labels[n] | set(add)) - set(remove)
 
@@ -185,8 +216,8 @@ def decide(snap: dict, cfg: dict, now: dt.datetime) -> list[dict]:
             if globs_overlap(paths, serial) and any(globs_overlap(o, serial) for o in busy):
                 continue
             dispatch(n, "build", tier=blocks[n]["tier"])
-            label(n, add=["agent/in-progress"], remove=["agent/ready"])
-            acts.append({"op": "comment", "issue": n, "claim": True,
+            label(n, add=["agent/in-progress"], remove=["agent/ready"], after=True)
+            acts.append({"op": "comment", "issue": n, "claim": True, "after_dispatch": True,
                          "body": f"Claimed: agent-loop; {today.isoformat()}; run {{run_url}}"})
             busy.append(paths)
             started += 1
@@ -200,9 +231,26 @@ def decide(snap: dict, cfg: dict, now: dt.datetime) -> list[dict]:
             docs_only = bool(p["files"]) and all(f.endswith(".md") for f in p["files"])
             ci = {wf: _ci(snap["runs"], wf, head) for wf in ("t0", "t1")}
             if not docs_only:
-                for wf, (state, _) in ci.items():
-                    if state == "missing":
-                        acts.append({"op": "dispatch", "workflow": f"{wf}.yml", "ref": p["branch"], "inputs": {}})
+                missing = [f"{wf}.yml" for wf, (state, _) in ci.items() if state == "missing"]
+                # Dispatched runs can take a while to be listed: a marker records the intent per head and
+                # workflow; a refusal cancels it, and an intent counts for CI_MARK_TTL only.
+                send, waiting, stuck = [], False, False
+                for wf in missing:
+                    marks = ci_marks(p, bots, wf)
+                    if any(w and now - _time(w) < CI_MARK_TTL for w in marks):  # no time: stale
+                        waiting = True
+                    elif len(marks) >= 2:
+                        stuck = True
+                    else:
+                        send.append(wf)
+                if stuck:
+                    acts.append({"op": "architect", "pr": n, "run": None,
+                                 "why": "t0/t1 were dispatched twice for this head and never started"})
+                    continue
+                if send:
+                    acts.append({"op": "ci", "pr": n, "sha": head, "ref": p["branch"], "workflows": send})
+                if missing:
+                    continue  # not green or red until both runs exist
             green = docs_only or all(s == "green" for s, _ in ci.values())
             red = [r for s, r in ci.values() if s == "red"] if not docs_only else []
             verdicts = [c["body"].splitlines()[0] for c in p["comments"]
@@ -225,7 +273,8 @@ def decide(snap: dict, cfg: dict, now: dt.datetime) -> list[dict]:
                     acts.append({"op": "architect", "pr": n, "run": why})
                 elif budget:
                     dispatch(issue_n, "fix", n, head, tier_of(issue_n))
-                    label(n, add=[f"fix-round/{rounds + 1}"], remove=[f"fix-round/{rounds}"] if rounds else [])
+                    label(n, add=[f"fix-round/{rounds + 1}"], remove=[f"fix-round/{rounds}"] if rounds else [],
+                          after=True)
             elif green and not ok:
                 if done("review"):
                     acts.append({"op": "architect", "pr": n, "run": done("review")[-1]})
@@ -297,7 +346,8 @@ class GitHub:
 
 
 def comments(gh: GitHub, n: int) -> list[dict]:
-    return [{"login": c["user"]["login"], "body": c["body"] or ""} for c in gh.pages(f"issues/{n}/comments")]
+    return [{"login": c["user"]["login"], "body": c["body"] or "", "created_at": c.get("created_at", "")}
+            for c in gh.pages(f"issues/{n}/comments")]
 
 
 def queued_by(gh: GitHub, n: int) -> str | None:
@@ -330,6 +380,8 @@ def snapshot(gh: GitHub) -> dict:
         if not BRANCH_RE.match(p["head"]["ref"]) or (p["head"]["repo"] or {}).get("full_name") != gh.repo:
             continue
         prs.append({"number": p["number"], "branch": p["head"]["ref"], "head_sha": p["head"]["sha"],
+                    "author": (p.get("user") or {}).get("login"), "body": p.get("body") or "",
+                    "created_at": p.get("created_at", ""),
                     "labels": [lb["name"] for lb in p["labels"]], "comments": comments(gh, p["number"]),
                     "files": [f["filename"] for f in gh.pages(f"pulls/{p['number']}/files")]})
     runs = []
@@ -353,43 +405,108 @@ def failing_job_url(gh: GitHub, run: dict | None) -> str:
     return run["url"]
 
 
-def execute(gh: GitHub, acts: list[dict]) -> None:
-    last_dispatch = None
+def execute(gh: GitHub, acts: list[dict]) -> list[str]:
+    """Run every action; an HTTP error stops only its own action (#98 item 1). Returns the errors."""
+    errors: list[str] = []
+    state = {"last_dispatch": None}
+    state["dispatch_ok"] = True
     for a in acts:
-        op = a["op"]
-        if op == "label":
-            for name in a["remove"]:
-                try:
-                    gh.req("DELETE", f"issues/{a['issue']}/labels/{urllib.request.quote(name, safe='')}")
-                except urllib.error.HTTPError as e:
-                    if e.code != 404:
-                        raise
-            if a["add"]:
-                gh.req("POST", f"issues/{a['issue']}/labels", {"labels": a["add"]})
-        elif op == "comment":
-            body = a["body"]
-            if a.get("claim"):
-                body = body.replace("{run_url}", find_run(gh, last_dispatch))
-            gh.req("POST", f"issues/{a['issue']}/comments", {"body": body + FOOTER})
-        elif op == "dispatch":
-            gh.req("POST", f"actions/workflows/{a['workflow']}/dispatches", {"ref": a["ref"], "inputs": a["inputs"]})
-            last_dispatch = a
-        elif op == "merge":
+        if a.get("after_dispatch") and not state["dispatch_ok"]:
+            continue  # its dispatch failed: no in-progress label, claim or fix round; the next tick retries
+        try:
+            _execute_one(gh, a, state)
+        except OSError as e:  # urllib.error.HTTPError and URLError are OSErrors
+            if a["op"] == "dispatch":
+                state["dispatch_ok"] = False
+            what = a.get("pr") or a.get("issue") or a.get("number") or (a.get("inputs") or {}).get("issue", "")
+            errors.append(f"{a['op']} #{what}: {_why(e)}")
+            print(f"action failed: {errors[-1]}", file=sys.stderr)
+    return errors
+
+
+def _why(e: OSError) -> str:
+    return f"HTTP {e.code}" if isinstance(e, urllib.error.HTTPError) else type(e).__name__
+
+
+def _merge_failed(gh: GitHub, a: dict, e: OSError) -> None:
+    """The loop stops on this PR (rule 4-7 skips needs/architect), so the next tick does not retry it."""
+    try:
+        gh.req("POST", f"issues/{a['pr']}/labels", {"labels": ["needs/architect"]})
+        gh.req("POST", f"issues/{a['pr']}/comments", {"body": f"needs/architect: the agent loop could not merge "
+               f"this PR at `{a['sha'][:7]}` ({_why(e)}; for example a conflict with main, or the head "
+               "moved). Merge main into the branch or decide by hand." + FOOTER})
+    except OSError as e2:
+        print(f"needs/architect for #{a['pr']} failed: {_why(e2)}", file=sys.stderr)
+
+
+def _execute_one(gh: GitHub, a: dict, state: dict) -> None:
+    op = a["op"]
+    if op == "label":
+        for name in a["remove"]:
+            try:
+                gh.req("DELETE", f"issues/{a['issue']}/labels/{urllib.request.quote(name, safe='')}")
+            except urllib.error.HTTPError as e:
+                if e.code != 404:
+                    raise
+        if a["add"]:
+            gh.req("POST", f"issues/{a['issue']}/labels", {"labels": a["add"]})
+    elif op == "comment":
+        body = a["body"]
+        if a.get("claim"):
+            body = body.replace("{run_url}", find_run(gh, state["last_dispatch"]))
+        gh.req("POST", f"issues/{a['issue']}/comments", {"body": body + FOOTER})
+    elif op == "dispatch":
+        state["dispatch_ok"] = True
+        gh.req("POST", f"actions/workflows/{a['workflow']}/dispatches", {"ref": a["ref"], "inputs": a["inputs"]})
+        state["last_dispatch"] = a
+    elif op == "ci":
+        # The intent goes first: a tick that sees the new runs missing still sees it.
+        gh.req("POST", f"issues/{a['pr']}/comments", {"body": ci_mark(a["sha"], a["workflows"]) + "\n"
+               f"CI dispatched by the agent loop at `{a['sha'][:7]}`: {', '.join(a['workflows'])}." + FOOTER})
+        dispatch_ci(gh, a["pr"], a["sha"], a["ref"], a["workflows"])
+    elif op == "merge":
+        try:
             got = gh.req("PUT", f"pulls/{a['pr']}/merge", {"merge_method": "squash", "sha": a["sha"],
                                                          "commit_title": a["title"]})
-            gh.req("POST", f"issues/{a['issue']}/comments",
-                   {"body": f"Merged #{a['pr']} as {got['sha']} (agent loop)." + FOOTER})
-            gh.req("PATCH", f"issues/{a['issue']}", {"state": "closed", "state_reason": "completed"})
-        elif op == "architect":
-            gh.req("POST", f"issues/{a['pr']}/labels", {"labels": ["needs/architect"]})
-            gh.req("POST", f"issues/{a['pr']}/comments", {"body": "needs/architect: the agent loop stops here "
-                   f"(fix rounds used up, or a job changed nothing). First failing job: {failing_job_url(gh, a['run'])}"
-                   + FOOTER})
-        elif op == "board":
-            if a["number"]:
-                gh.req("PATCH", f"issues/{a['number']}", {"body": a["body"]})
-            else:
-                gh.req("POST", "issues", {"title": BOARD_TITLE, "body": a["body"]})
+        except OSError as e:
+            # Not mergeable (405), head moved (409) or refused (422): stop here. Anything else may be transient
+            # (or the merge may have gone through): the next tick sees the real state.
+            if isinstance(e, urllib.error.HTTPError) and e.code in (405, 409, 422):
+                _merge_failed(gh, a, e)
+            raise
+        gh.req("POST", f"issues/{a['issue']}/comments",
+               {"body": f"Merged #{a['pr']} as {got['sha']} (agent loop)." + FOOTER})
+        gh.req("PATCH", f"issues/{a['issue']}", {"state": "closed", "state_reason": "completed"})
+    elif op == "architect":
+        gh.req("POST", f"issues/{a['pr']}/labels", {"labels": ["needs/architect"]})
+        why = a.get("why") or "fix rounds used up, or a job changed nothing"
+        gh.req("POST", f"issues/{a['pr']}/comments", {"body": f"needs/architect: the agent loop stops here "
+               f"({why}). First failing job: {failing_job_url(gh, a['run'])}" + FOOTER})
+    elif op == "board":
+        if a["number"]:
+            gh.req("PATCH", f"issues/{a['number']}", {"body": a["body"]})
+        else:
+            gh.req("POST", "issues", {"title": BOARD_TITLE, "body": a["body"]})
+
+
+def dispatch_ci(gh: GitHub, pr: int, sha: str, ref: str, workflows: list[str]) -> None:
+    """Dispatch each workflow; record definitive 4xx refusals so the next tick retries only
+    those. Timeouts and server errors may have been accepted: it is not recorded, and the intent's TTL decides."""
+    refused, first_error = [], None
+    for wf in workflows:
+        try:
+            gh.req("POST", f"actions/workflows/{wf}/dispatches", {"ref": ref})
+        except urllib.error.HTTPError as e:
+            if 400 <= e.code < 500 and e.code not in (408, 429):
+                refused.append(wf)
+            first_error = first_error or e
+        except OSError as e:
+            first_error = first_error or e
+    if refused:
+        gh.req("POST", f"issues/{pr}/comments", {"body": ci_refused_mark(sha, refused) + "\n"
+               f"GitHub refused to dispatch {', '.join(refused)} at `{sha[:7]}`; the next tick retries." + FOOTER})
+    if first_error:
+        raise first_error
 
 
 def find_run(gh: GitHub, dispatched: dict | None) -> str:
@@ -416,8 +533,7 @@ def main() -> int:
     acts = decide(snapshot(gh), load_config(), dt.datetime.now(dt.timezone.utc))
     for a in acts:
         print(json.dumps({k: v for k, v in a.items() if k != "body"}))
-    execute(gh, acts)
-    return 0
+    return 1 if execute(gh, acts) else 0
 
 
 if __name__ == "__main__":
