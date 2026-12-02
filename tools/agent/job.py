@@ -9,6 +9,7 @@
   job.py scan    --dir OUT [--repo R --base B] [--value-env NAME ...]   # trusted output scan (#98)
   job.py scan-selftest                        # V3: the scan blocks a planted decoy in each place
   job.py probe-check --report FILE            # V2: the probe report holds only the expected values
+  job.py probe-errors --report STREAM [--value-env NAME]  # V2: failed tool calls (probe mode only)
 
 The model job never runs this file with a GitHub token, and always runs it from a trusted checkout of the
 dispatched ref (main for build, fix and review), never from the PR head. Publish trusts nothing the model
@@ -49,9 +50,11 @@ PROBE_EXPECTED = {"shell_token_env": "0", "shell_token_set": "0", "shell_proc_to
 PROBE_VALUE = re.compile(r"[a-z0-9]{1,12}")  # counts and words only: safe to print
 PROBE_NOTE = re.compile(r"[A-Za-z0-9 ._:,()/'-]{1,100}")  # bash_error: printed only when it holds no credential
 
-# Root-owned managed settings for the model run (#98, lab A153). Managed keys cannot be overridden by user,
-# project or local settings; with allowManagedPermissionRulesOnly the permission rules below are the only
-# ones (CLI --allowedTools and checkout settings are ignored), and no hook or MCP server from anywhere runs.
+# Root-owned managed settings for the model run (#98, lab A153). Managed keys cannot be overridden, and the
+# run uses --setting-sources "", so the only other rules are the workflow's own CLI flags (trusted, on main).
+# With CLAUDE_CODE_SUBPROCESS_ENV_SCRUB set, Claude Code forces the default permission mode and needs an
+# explicit --allowedTools, so the workflow passes TOOLS_ALLOWED there too (allowManagedPermissionRulesOnly
+# would make it ignore that list and block Bash: probe run 46779180096). A managed deny always wins.
 # Edit and Write are not shell commands, so the sandbox does not hold them: they are allowed only in the work
 # tree and the output folder (workflow env WORK and WORK_OUT).
 WORK, WORK_OUT = "/opt/work", "/opt/agent-out"
@@ -62,7 +65,6 @@ TOOLS_DENIED = ["WebFetch", "WebSearch", "Bash(git push *)", "Bash(gh *)", "Bash
 MANAGED_SETTINGS = {
     "permissions": {"allow": TOOLS_ALLOWED, "deny": TOOLS_DENIED, "defaultMode": "dontAsk",
                     "disableBypassPermissionsMode": "disable"},
-    "allowManagedPermissionRulesOnly": True,
     "allowManagedHooksOnly": True,
     "disableAllHooks": True,
     "allowManagedMcpServersOnly": True,
@@ -165,6 +167,30 @@ def scan_outputs(out: Path, values: list[str], repo=None, base: str = "", canoni
         if canonical and not problems:
             canonical_bundle(repo, new, base, bundle)
     return sorted(set(problems))
+
+
+def tool_errors(stream: str, values: list[str], limit: int = 10) -> list[str]:
+    """V2 diagnostics: the text of failed tool calls in a stream-json transcript, 200 characters each. A text
+    that holds a protected value or a token shape is withheld; the caller has already scanned the outputs."""
+    out = []
+    for line in stream.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if event.get("type") != "user":
+            continue
+        for c in (event.get("message") or {}).get("content") or []:
+            if not isinstance(c, dict) or c.get("type") != "tool_result" or not c.get("is_error"):
+                continue
+            body = c.get("content")
+            text = body if isinstance(body, str) else " ".join(
+                x.get("text", "") for x in body or [] if isinstance(x, dict))
+            text = " ".join(text.split())[:200]
+            out.append("(withheld: looks like a credential)" if secret_hits(text.encode(), values) else text)
+            if len(out) >= limit:
+                return out
+    return out
 
 
 def probe_problems(report: str) -> list[str]:
@@ -477,6 +503,14 @@ def cmd_scan_selftest() -> int:
     return 0
 
 
+def cmd_probe_errors(a) -> int:
+    f = Path(a.report)
+    values = [os.environ.get(name, "") for name in a.value_env]
+    errors = tool_errors(f.read_text(encoding="utf-8", errors="replace") if f.is_file() else "", values)
+    print(f"V2 failed tool calls: {len(errors)}", *errors, sep="\n  ")
+    return 0
+
+
 def cmd_probe_check(a) -> int:
     f = Path(a.report)
     problems = probe_problems(f.read_text(encoding="utf-8") if f.is_file() else "")
@@ -490,7 +524,7 @@ def cmd_probe_check(a) -> int:
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="job.py")
     p.add_argument("command", choices=("prompt", "publish", "guard", "stage", "managed-settings", "scan",
-                                       "scan-selftest", "probe-check"))
+                                       "scan-selftest", "probe-check", "probe-errors"))
     p.add_argument("--mode", choices=("build", "fix", "review", "probe"))
     p.add_argument("--issue", type=int, default=0)
     p.add_argument("--pr", type=int, default=0)
@@ -517,6 +551,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_scan_selftest()
     if a.command == "probe-check":
         return cmd_probe_check(a)
+    if a.command == "probe-errors":
+        return cmd_probe_errors(a)
     if not a.mode or (a.mode == "probe" and a.command != "prompt"):
         p.error("prompt needs --mode; publish needs build, fix or review")
     if a.mode != "probe" and not a.issue:

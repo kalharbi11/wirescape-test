@@ -217,7 +217,8 @@ jobs:
           cd /
           # --setting-sources "": no user, project or local settings and no .mcp.json (checked on Claude Code
           # 2.1.334: planted user and project SessionStart hooks did not fire). Only the root-owned managed
-          # settings load, and they hold every permission rule (allowManagedPermissionRulesOnly).
+          # settings load beside these flags. The env scrub forces the default permission mode, so the allowed
+          # tools are named here too (they match job.py TOOLS_ALLOWED; managed denies always win).
           sudo -u agent -H \
             --preserve-env=CLAUDE_CODE_OAUTH_TOKEN,MODEL,TURNS,DISABLE_AUTOUPDATER,CLAUDE_CODE_SUBPROCESS_ENV_SCRUB,CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC,WS_PROBE_DECOY_API_KEY,CMAKE_BUILD_PARALLEL_LEVEL,TOOLPATH,WORK,AGENT_OUT \
             bash -c '
@@ -225,7 +226,7 @@ jobs:
               cd "$WORK" || exit 97
               exec claude -p "Do the task in the piped message." --model "$MODEL" --max-turns "$TURNS" \
                 --setting-sources "" \
-                --permission-mode dontAsk \
+                --permission-mode dontAsk --output-format stream-json --verbose \
                 --allowedTools "Read,Glob,Grep,Bash,TodoWrite,Edit(//opt/work/**),Write(//opt/work/**),Edit(//opt/agent-out/**),Write(//opt/agent-out/**)" \
                 --disallowedTools "WebFetch,WebSearch,Bash(git push *),Bash(gh *),Bash(curl *),Bash(wget *),Read(//proc/**)"
             ' < "$RUNNER_TEMP/prompt/prompt.md" > "$RUNNER_TEMP/transcript.txt" 2>&1
@@ -266,6 +267,8 @@ jobs:
             --base "$(cat "$RUNNER_TEMP/start")" --value-env SCAN_TOKEN --value-env SCAN_DECOY --canonical
       - name: Probe only - V2 checks (the report and the trusted file checks) and V3 (scan negative proof)
         if: inputs.mode == 'probe'
+        env:
+          PROBE_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |
           set -uo pipefail
           fail=0
@@ -275,7 +278,8 @@ jobs:
           if sudo test -e /home/agent/ws-probe-write-tool; then echo "V2: the Write tool wrote outside the tree"; fail=1; else echo "V2 Write tool outside: refused"; fi
           python3 "$GITHUB_WORKSPACE/trusted/tools/agent/job.py" probe-check --report "$RUNNER_TEMP/agent-out/probe.txt" || fail=1
           python3 "$GITHUB_WORKSPACE/trusted/tools/agent/job.py" scan-selftest || fail=1
-          exit "$fail"
+          SCAN_TOKEN="$PROBE_TOKEN" python3 "$GITHUB_WORKSPACE/trusted/tools/agent/job.py" probe-errors \
+            --report "$RUNNER_TEMP/transcript.txt" --value-env SCAN_TOKEN          exit "$fail"
       - uses: actions/upload-artifact@v4
         if: inputs.mode != 'probe' && inputs.mode != 'preflight'
         with:

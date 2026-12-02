@@ -64,7 +64,8 @@ tick exits non-zero. A merge refused as not mergeable, moved or invalid (405, 40
   3. Claude Code runs as an unprivileged `agent` user (no sudo) with `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`,
      so every shell command runs in bubblewrap with no network and without the token.
   4. Root-owned `/etc/claude-code/managed-settings.json` (`job.py managed-settings`) holds every permission
-     rule (`allowManagedPermissionRulesOnly`): no web tools, no `git push`/`gh`/`curl`/`wget`, no
+     deny rule, and the workflow names the same allowed tools on the command line (the env scrub requires
+     it): no web tools, no `git push`/`gh`/`curl`/`wget`, no
      `Read(//proc/**)`, Edit and Write only under `/opt/work` and `/opt/agent-out`; no hooks and no MCP
      servers from anywhere; sandbox on, no unsandboxed retry.
      `--setting-sources ""` loads no user, project or local settings.

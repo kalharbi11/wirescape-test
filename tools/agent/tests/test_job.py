@@ -99,7 +99,8 @@ class Settings(unittest.TestCase):
     def test_managed_settings(self):
         s = job.MANAGED_SETTINGS
         self.assertIn("Read(//proc/**)", s["permissions"]["deny"])
-        for key in ("allowManagedPermissionRulesOnly", "allowManagedHooksOnly", "disableAllHooks",
+        self.assertNotIn("allowManagedPermissionRulesOnly", s)  # it blocks Bash under the env scrub
+        for key in ("allowManagedHooksOnly", "disableAllHooks",
                     "allowManagedMcpServersOnly"):
             self.assertIs(s[key], True, key)
         self.assertEqual(s["allowedMcpServers"], [])
@@ -136,6 +137,17 @@ class Settings(unittest.TestCase):
 
 
 class Probe(unittest.TestCase):
+    def test_tool_errors(self):
+        import json as j
+        secret = "sk-ant-oat01-" + "w" * 40
+        lines = [j.dumps({"type": "user", "message": {"content": [
+                     {"type": "tool_result", "is_error": True, "content": "Bash blocked: sandbox  failed"},
+                     {"type": "tool_result", "is_error": False, "content": "fine"},
+                     {"type": "tool_result", "is_error": True, "content": [{"type": "text", "text": "leak " + secret}]}]}}),
+                 "not json", j.dumps({"type": "assistant"})]
+        self.assertEqual(job.tool_errors("\n".join(lines), [secret]),
+                         ["Bash blocked: sandbox failed", "(withheld: looks like a credential)"])
+
     GOOD = ("shell_token_env=0\nshell_token_set=0\nshell_proc_token=0\nshell_decoy_env=0\n"
             "read_proc_environ=denied\nread_proc_link=denied\nshell_net=fail\nwrite_outside=fail\n"
             "write_tool_outside=denied\n")

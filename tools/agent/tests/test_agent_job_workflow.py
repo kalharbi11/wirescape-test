@@ -76,6 +76,16 @@ class AgentJobWorkflowTest(unittest.TestCase):
         self.assertIn("Read(//proc/**)", step)
         self.assertNotIn("dangerously", step)
 
+    def test_cli_tools_match_managed_settings(self):
+        import sys
+        sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+        import job
+        step = self.body("Model run")
+        allowed = re.search(r'--allowedTools "([^"]+)"', step)[1].split(",")
+        denied = re.search(r'--disallowedTools "([^"]+)"', step)[1].split(",")
+        self.assertEqual(allowed, job.TOOLS_ALLOWED)
+        self.assertEqual(denied, job.TOOLS_DENIED)
+
     def test_managed_settings_root_owned(self):
         step = self.body("Root-owned managed settings")
         self.assertIn("install -D -o root -g root -m 644", step)
@@ -118,7 +128,11 @@ class AgentJobWorkflowTest(unittest.TestCase):
         self.assertIn("inputs.mode != 'preflight'", self.st[index(self.st, "actions/upload-artifact")][1])
         self.assertIn("inputs.mode != 'preflight'", self.publish.split("steps:", 1)[0])
         secret_steps = [name for name, body in self.st if "secrets." in body]
-        self.assertEqual(secret_steps, [n for n, _ in self.st if n.startswith(("Model run", "Trusted output scan"))])
+        self.assertEqual(secret_steps, [n for n, _ in self.st
+                                        if n.startswith(("Model run", "Trusted output scan", "Probe only - V2"))])
+        for name, body in self.st:
+            if "secrets." in body:
+                self.assertRegex(body, r"if: inputs.mode (!= 'preflight'|== 'probe')", name)
         self.assertLess(index(self.st, "Egress limit"), index(self.st, "Preflight ends here"))
 
     def test_refusals_are_curl_exit_7(self):
