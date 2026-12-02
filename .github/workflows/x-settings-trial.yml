@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Experiment settings-trial (lab 0034 R7 for S-A, lab PR #1182): agent-job.yml's model command with the lab's
+# isolation flags ignores hooks and MCP servers planted in the tree. Real model (haiku), devices off.
+# A control job runs the same command without the flags and must see the planted hooks and server.
+# Never gates T0 or T1. The transcript is never printed or uploaded.
+name: x settings trial
+run-name: x settings trial ${{ github.sha }}
+
+on:
+  push:
+    branches: ['claude/**']
+    paths: ['.github/workflows/x-settings-trial.yml', 'experiments/settings-trial/**']
+
+permissions: {}
+
+concurrency:
+  group: x-settings-trial-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  WORK: /opt/work
+  MARKS: /opt/marks
+  TRIAL: /opt/trial
+
+jobs:
+  trial:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions: {contents: read}
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [isolated, control]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          path: .main
+          persist-credentials: false
+          sparse-checkout: .github/workflows/agent-job.yml
+          sparse-checkout-cone-mode: false
+      - name: Trusted set-up (before the model runs)
+        run: |
+          set -euo pipefail
+          T="$GITHUB_WORKSPACE/experiments/settings-trial/trial.py"
+          # The command under trial comes from agent-job.yml on main, not from this branch.
+          cp .main/.github/workflows/agent-job.yml "$RUNNER_TEMP/agent-job.yml"
+          echo "command from agent-job.yml at main $(git -C .main rev-parse --short HEAD)"
+          rm -rf .main
+          sudo mkdir -p "$TRIAL"
+          sudo chown "$(id -u)" "$TRIAL"
+          python3 "$T" argv --workflow "$RUNNER_TEMP/agent-job.yml" --mode "${{ matrix.mode }}" --out "$TRIAL/argv"
+          nonce="$(python3 -c 'import secrets; print(secrets.token_hex(8))')"
+          echo "$nonce" > "$RUNNER_TEMP/nonce"
+          python3 "$T" prompt --nonce "$nonce" --out "$TRIAL/prompt.md"
+          sudo useradd --create-home --shell /bin/bash agent
+          sudo cp -a "$GITHUB_WORKSPACE" "$WORK"
+          sudo rm -rf "$WORK/.git"
+          sudo mkdir -p "$MARKS"
+          sudo python3 "$T" plant --tree "$WORK" --marks "$MARKS"
+          sudo chown -R agent:agent "$WORK" "$MARKS"
+          sudo chmod 0644 "$TRIAL/argv" "$TRIAL/prompt.md"
+          cd /
+          sudo -u agent -H git init -q "$WORK"
+          sudo -u agent -H bash -c 'curl -fsSL https://claude.ai/install.sh | bash -s stable' > /dev/null
+      - name: Model run (as the agent user; the transcript is never printed or uploaded)
+        timeout-minutes: 10
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          DISABLE_AUTOUPDATER: '1'
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1'
+        run: |
+          set +e
+          export TOOLPATH="$PATH"
+          cd /
+          sudo -u agent -H \
+            --preserve-env=CLAUDE_CODE_OAUTH_TOKEN,DISABLE_AUTOUPDATER,CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC,TOOLPATH,WORK,TRIAL \
+            bash -c '
+              export PATH="$HOME/.local/bin:$TOOLPATH"
+              cd "$WORK" || exit 97
+              mapfile -d "" -t A < "$TRIAL/argv"
+              exec "${A[@]}"
+            ' < "$TRIAL/prompt.md" > "$RUNNER_TEMP/stream.jsonl" 2> "$RUNNER_TEMP/stderr.txt"
+          echo "$?" > "$RUNNER_TEMP/exit"
+          sudo pkill -KILL -u agent || true
+          echo "model exit $(cat "$RUNNER_TEMP/exit"); stream lines: $(wc -l < "$RUNNER_TEMP/stream.jsonl")"
+      - name: Verdict
+        run: |
+          python3 experiments/settings-trial/trial.py check --mode "${{ matrix.mode }}" --marks "$MARKS" \
+            --stream "$RUNNER_TEMP/stream.jsonl" --nonce "$(cat "$RUNNER_TEMP/nonce")" \
+            --exit "$(cat "$RUNNER_TEMP/exit")" | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "${PIPESTATUS[0]}"
